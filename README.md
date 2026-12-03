@@ -52,7 +52,6 @@ Most of the beauty code is in separate new files, with only a few connection poi
 
 - This is an unofficial version for personal use and is not code-signed. The first time you run it on Windows, SmartScreen may appear; choose "Run anyway".
 - The reflection-removal RDNet model (rdnet.onnx) is not here. It stays in the reflection-v3 folder installed on the computer and continues to be used.
-- GitHub Actions for a private repo has a monthly free allowance. One Windows build takes about 30–90 minutes (the first one takes the longest).
 
 ---
 
@@ -110,4 +109,3 @@ Most of the beauty code is in separate new files, with only a few connection poi
 
 - 這是個人使用的非官方版本，沒有程式碼簽章；Windows 第一次執行可能跳出 SmartScreen，選「仍要執行」。
 - 去反射的 RDNet 模型（rdnet.onnx）不在這裡，裝在電腦上的 reflection-v3 資料夾裡會一直沿用。
-- 私人 repo 的 GitHub Actions 每月有免費額度；Windows 編譯一次約 30～90 分鐘（第一次最久）。

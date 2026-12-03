@@ -1,3 +1,61 @@
+# LightCraft Beauty (automatic builds)
+
+Automatically apply "beauty + anchor positioning + reflection removal" to every new release of the official [LightCraft](https://github.com/storytold/lightcraft),
+and build the Windows exe on GitHub. You no longer need to package it by hand.
+
+## How it works
+
+```
+Every day at 02:00 (Taipei)
+  └─ Does the official project have a new stable release vX.Y.Z?
+       ├─ No → do nothing
+       └─ Yes → download the official source → apply patches/beauty.patch
+                 ├─ Success → build on Windows → publish Release "beauty-vX.Y.Z"
+                 │            → update the patch to match the new version (easier to merge next time)
+                 └─ Conflict → open an Issue listing the conflicting files, with the conflict content for resolving
+```
+
+- The finished build is on the **Releases** page: `LightCraft-X.Y.Z-Beauty.zip`. Unzip it and run 「安裝美顏版.bat」.
+- To build right away: **Actions → Build LightCraft Beauty → Run workflow** (you can specify a version, or check force to rebuild).
+- Pushing after you change `patches/` or `kit/` also rebuilds automatically.
+- Loupedeck gen 1: the zip includes 「設定Loupedeck指向官方目錄.bat」 (the setup tool from the 0.21.1 package; it does not depend on the version).
+
+## Files
+
+| Path | Contents |
+|---|---|
+| `patches/beauty.patch` | All of the beauty version's changes to the official source |
+| `BASE` | The official version this patch matches |
+| `kit/` | Install and restore scripts, the Loupedeck setup tool, and instructions that go into the zip |
+| `scripts/apply.sh` | Applies the patch with a three-way merge, and outputs a conflict list or an updated patch |
+| `.github/workflows/build.yml` | Automatic check, apply, build, and publish |
+
+## When there is a conflict
+
+When the official project changes the same code the beauty version also changed, the Issue lists the files. How to resolve it:
+
+1. On that run's Actions page, download the `conflicts` artifact (it contains `conflicts.diff`).
+2. Give it to Claude to handle, or apply it on the official source yourself and resolve the conflicts.
+3. Generate a new patch: `git add -A && git diff --cached --binary vX.Y.Z -- . ':(exclude)Cargo.lock' > patches/beauty.patch`,
+   change `BASE` to `vX.Y.Z`, then commit & push. The system rebuilds automatically.
+
+## Structure of the beauty code (to reduce conflicts)
+
+Most of the beauty code is in separate new files, with only a few connection points left in the official files:
+
+- New files: `crates/pipeline/src/beauty.rs`, `crates/gpu/src/wgsl/beauty.wgsl`, `crates/develop/src/beauty*`,
+  `crates/engine/src/cmd/beauty_faces.rs`, `crates/engine/src/reflection.rs`,
+  `crates/ui-egui/src/panels/edit/beauty.rs`, `crates/ui-egui/locales/beauty/*.json`, the test files…
+- Changes to official files: about 35 files, 547 lines (1,239 lines before it was modularized).
+
+## Notes
+
+- This is an unofficial version for personal use and is not code-signed. The first time you run it on Windows, SmartScreen may appear; choose "Run anyway".
+- The reflection-removal RDNet model (rdnet.onnx) is not here. It stays in the reflection-v3 folder installed on the computer and continues to be used.
+- GitHub Actions for a private repo has a monthly free allowance. One Windows build takes about 30–90 minutes (the first one takes the longest).
+
+---
+
 # LightCraft Beauty（自動編譯）
 
 把「美顏＋錨點定位＋去反射」自動套到官方 [LightCraft](https://github.com/storytold/lightcraft) 每一個新版本，

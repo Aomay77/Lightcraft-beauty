@@ -1,0 +1,216 @@
+name: Build LightCraft Beauty
+
+# Every day: if the official LightCraft has a release this repository has not built yet, apply the
+# beauty patch to it, build the Windows exe and publish it as a GitHub Release here.
+# Run it by hand (Actions → Build LightCraft Beauty → Run workflow) to build now, a given tag,
+# or rebuild after changing the patch.
+on:
+  schedule:
+    - cron: "0 18 * * *" # 02:00 Taipei
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Official tag to build (blank = latest stable release)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even if that release already exists"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: [patches/**, kit/**, scripts/**, .github/workflows/build.yml]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: beauty-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/storytold/lightcraft.git
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.p.outputs.tag }}
+      build: ${{ steps.p.outputs.build }}
+    steps:
+      - id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force || github.event_name == 'push' }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | awk -F/ '{print $3}' \
+                  | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          build=true
+          if [ "$FORCE" != "true" ] && gh release view "beauty-$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+            echo "beauty-$tag already exists: nothing to do."
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Official tag: $tag, build: $build"
+
+  apply:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the official source
+        run: |
+          git clone --quiet "$UPSTREAM" ../upstream
+          git -C ../upstream checkout --quiet "$TAG"
+      - name: Apply the beauty patch
+        id: apply
+        run: |
+          set +e
+          bash scripts/apply.sh ../upstream patches/beauty.patch out
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+      - name: Report conflicts
+        if: failure() && steps.apply.outputs.code == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Beauty patch conflicts with LightCraft $TAG"
+          if ! gh issue list --state open --search "$title in:title" --json number --jq '.[0].number' | grep -q .; then
+            {
+              echo "The beauty patch did not apply cleanly to the official **$TAG**."
+              echo
+              echo "Conflicting files:"
+              sed 's/^/- `/; s/$/`/' out/conflicts.txt
+              echo
+              echo "Download the \`conflicts\` artifact of [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID),"
+              echo "resolve the conflicts (or ask Claude to), commit the new \`patches/beauty.patch\` and \`BASE\`,"
+              echo "and the build runs again by itself."
+            } > issue.md
+            gh issue create --title "$title" --body-file issue.md
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.apply.outputs.code == '2'
+        with:
+          name: conflicts
+          path: |
+            out/conflicts.txt
+            out/conflicts.diff
+            out/apply.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patch
+          path: out/beauty.refreshed.patch
+          if-no-files-found: error
+
+  build:
+    needs: [plan, apply]
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: beauty
+      - uses: actions/download-artifact@v4
+        with:
+          name: patch
+          path: patch
+      - name: Fetch the official source and apply the patch
+        run: |
+          git clone --quiet --depth 1 --branch "$TAG" "$UPSTREAM" lc
+          git -C lc apply --whitespace=nowarn ../patch/beauty.refreshed.patch
+      - name: Fetch craft-fonts (Chinese / Japanese UI text)
+        run: |
+          ref=$(sed -n 's/^[[:space:]]*craft-fonts-ref:[[:space:]]*\([0-9a-f]\{40\}\).*/\1/p' lc/.github/workflows/release.yml | head -1)
+          echo "craft-fonts $ref"
+          git clone --quiet https://github.com/storytold/craft-fonts.git craft-fonts
+          if [ -n "$ref" ]; then git -C craft-fonts checkout --quiet "$ref"; fi
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: lc
+          key: beauty-windows
+      - name: Build
+        working-directory: lc
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}\craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+          LIGHTCRAFT_BUILD_CHANNEL: stable
+          # static CRT, as the official build: no VC++ redistributable needed
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release -p lightcraft -p lightcraft-cli \
+            --features lightcraft/heif,lightcraft-cli/heif --target x86_64-pc-windows-msvc
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $name = "LightCraft-$ver-Beauty"
+          $stage = "dist\$name"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $bin = "lc\target\x86_64-pc-windows-msvc\release"
+          Copy-Item "$bin\lightcraft.exe", "$bin\lightcraft-cli.exe" $stage
+          Copy-Item "beauty\kit\*" $stage -Recurse
+          Copy-Item "patch\beauty.refreshed.patch" "$stage\LightCraft-$ver-Beauty.patch"
+          Copy-Item "lc\NOTICE" $stage -ErrorAction SilentlyContinue
+          @(
+            "LightCraft $ver + Beauty",
+            "Official source: $env:TAG ($(git -C lc rev-parse HEAD))",
+            "Beauty repo:     $env:GITHUB_REPOSITORY@$(git -C beauty rev-parse --short HEAD)",
+            "Built:           $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC"
+          ) | Set-Content "$stage\BUILD-INFO.txt" -Encoding utf8
+          & "$stage\lightcraft-cli.exe" --version
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\$name.zip"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=${TAG#v}
+          notes="LightCraft $ver（官方 $TAG）+ 美顏／錨點／去反射。
+
+          安裝：解壓縮後關閉 LightCraft，執行「安裝美顏版.bat」。
+          去反射元件（reflection-v3 資料夾）與臉部模型沿用你電腦上已安裝的，不需重新下載。
+          官方更新說明：https://github.com/storytold/lightcraft/releases/tag/$TAG"
+          gh release delete "beauty-$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "beauty-$TAG" "dist/LightCraft-$ver-Beauty.zip" -R "$GITHUB_REPOSITORY" \
+            --title "LightCraft $ver 美顏版" --notes "$notes"
+
+  save-patch:
+    # The patch rebased onto the release just built: the next release merges against it.
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: patch
+          path: ../patch
+      - run: |
+          cp ../patch/beauty.refreshed.patch patches/beauty.patch
+          echo "$TAG" > BASE
+          git config user.name "beauty-bot"
+          git config user.email "beauty-bot@users.noreply.github.com"
+          git add patches/beauty.patch BASE
+          if git diff --cached --quiet; then echo "patch unchanged"; exit 0; fi
+          git commit -m "Rebase the beauty patch onto $TAG [skip ci]"
+          git push

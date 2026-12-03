@@ -1,0 +1,35 @@
+﻿LightCraft 美顏版（自動編譯）
+
+這個壓縮檔由 GitHub 自動產生：官方 LightCraft 每次發佈新版，
+系統會自動把美顏、錨點定位、去反射功能套上去，編好新的 lightcraft.exe。
+
+安裝
+1. 關閉 LightCraft。
+2. 解壓縮整個 zip。
+3. 執行「安裝美顏版.bat」，同意管理員權限。
+   - 會自動找到官方安裝目錄（C:\Program Files\ArtCraft\LightCraft 等）。
+   - 第一次會把官方 exe 備份成 lightcraft.exe.official.<版本>.bak。
+   - 只換 lightcraft.exe 和 lightcraft-cli.exe；圖庫、設定、臉部模型、reflection-v3 都不動。
+   - 官方裝在其他位置：命令列執行  安裝美顏版.bat "D:\你的\LightCraft路徑"
+
+Loupedeck 一代
+- 支援。Loupedeck 橋接程式（%USERPROFILE%\LoupedeckLightCraft）透過控制埠 7980 操作 LightCraft，
+  新版官方的控制協定與 0.21.1 相容，按鍵對應不用改。
+- 已經設定過的電腦：Loupedeck 指向的是官方目錄裡的 lightcraft.exe，
+  執行「安裝美顏版.bat」換好 exe 後，從桌面 Loupedeck 啟動器開啟就是新版，不需要重設。
+- 新電腦或第一次設定：先執行「安裝美顏版.bat」，再執行「設定Loupedeck指向官方目錄.bat」（一般權限即可）。
+  原設定會備份成 .before-official-path.bak；啟動橋接時仍會關閉 Loupedeck 官方軟體以釋放硬體。
+
+還原官方版
+- 執行「還原官方版.bat」。
+
+注意
+- 官方更新後，請先用官方安裝程式更新，再裝同版本的美顏版。
+  （官方安裝程式會覆蓋 exe，只要重新執行「安裝美顏版.bat」即可。）
+- 去反射需要 LightCraft 目錄裡有 reflection-v3 資料夾（第一次從舊套件複製，之後一直沿用）。
+- 臉部模型（YuNet、FaceMesh 468）裝在 %APPDATA%\LightCraft\models，換版本不需重裝。
+
+檔案
+- lightcraft.exe / lightcraft-cli.exe：美顏版主程式與命令列工具
+- LightCraft-<版本>-Beauty.patch：這一版的完整原始碼修改
+- BUILD-INFO.txt：對應的官方版本與編譯時間

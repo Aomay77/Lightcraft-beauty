@@ -17,7 +17,8 @@ Loupedeck 一代
   新版官方的控制協定與 0.21.1 相容，按鍵對應不用改。
 - 已經設定過的電腦：Loupedeck 指向的是官方目錄裡的 lightcraft.exe，
   執行「安裝美顏版.bat」換好 exe 後，從桌面 Loupedeck 啟動器開啟就是新版，不需要重設。
-- 新電腦或第一次設定：先執行「安裝美顏版.bat」，再執行「設定Loupedeck指向官方目錄.bat」（一般權限即可）。
+- 「安裝美顏版.bat」裝好後會自動把 Loupedeck 指向美顏版（電腦上有 LoupedeckLightCraft 資料夾時）。
+  需要單獨重設時，再執行「設定Loupedeck指向官方目錄.bat」（一般權限即可）。
   原設定會備份成 .before-official-path.bak；啟動橋接時仍會關閉 Loupedeck 官方軟體以釋放硬體。
 
 還原官方版

@@ -2861,10 +2861,10 @@ index 31489ba47..c4ef23c7a 100644
      use super::*;
 diff --git a/crates/gpu/src/render/beauty.rs b/crates/gpu/src/render/beauty.rs
 new file mode 100644
-index 000000000..79031a80c
+index 000000000..2683b97ab
 --- /dev/null
 +++ b/crates/gpu/src/render/beauty.rs
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,163 @@
 +//! The beauty stage on the GPU (the `beauty` branch): the twin of `lightcraft_pipeline::beauty`
 +//! (`wgsl/beauty.wgsl`), run after noise reduction.
 +
@@ -2968,6 +2968,15 @@ index 000000000..79031a80c
 +    let (w, h) = (plan.w, plan.h);
 +    let Some((k_eye, k_slim)) = beauty::warp_amounts(&s.beauty) else { return img };
 +    let faces = beauty::warp_faces(s, &plan.frame, w, h);
++    // v2 (the face mesh): the jawline warp runs on the host, as the CPU's
++    let meshes = beauty::v2::mesh_faces(s, &plan.frame, w, h);
++    if !meshes.is_empty() {
++        let mut host = cx.read_rgb(&img, w, h);
++        let lim = limit.map(|l| cx.read_plane(l, w, h));
++        if beauty::v2::warp(&mut host, s, &meshes, &faces, lim.as_ref()) {
++            return cx.gpu.upload(super::rgb_words(&host));
++        }
++    }
 +    if faces.is_empty() || w < 2 || h < 2 {
 +        return img;
 +    }
@@ -2983,6 +2992,16 @@ index 000000000..79031a80c
 +fn tone(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, limit: Option<&Buf>) -> Buf {
 +    let s = &*plan.settings;
 +    let (w, h) = (plan.w, plan.h);
++    // v2 (the face mesh) runs on the host, so CPU and GPU renders stay identical
++    let meshes = beauty::v2::mesh_faces(s, &plan.frame, w, h);
++    if !meshes.is_empty() && beauty::params(s, plan.px_per_long as f32).is_some() {
++        let mut host = cx.read_rgb(&img, w, h);
++        let lim = limit.map(|l| cx.read_plane(l, w, h));
++        let excludes = beauty::exclude_faces(s, &plan.frame, w, h);
++        if beauty::v2::apply(&mut host, s, &meshes, &excludes, lim.as_ref()) {
++            return cx.gpu.upload(super::rgb_words(&host));
++        }
++    }
 +    let Some(p) = beauty::params(s, plan.px_per_long as f32) else { return img };
 +    if w < 4 || h < 4 {
 +        return img;
@@ -3964,10 +3983,10 @@ index 000000000..165d25f63
 +}
 diff --git a/crates/pipeline/src/beauty.rs b/crates/pipeline/src/beauty.rs
 new file mode 100644
-index 000000000..8eae7f02f
+index 000000000..a3f27eae6
 --- /dev/null
 +++ b/crates/pipeline/src/beauty.rs
-@@ -0,0 +1,2383 @@
+@@ -0,0 +1,2385 @@
 +//! Beauty stage (the `beauty` branch): skin smoothing (磨皮) and whitening (美白) on the
 +//! scene-linear image, weighted by a skin mask.
 +//!
@@ -3990,6 +4009,8 @@ index 000000000..8eae7f02f
 +use lightcraft_raster::{Plane, Rgb32f};
 +
 +use crate::geometry::Frame;
++
++pub mod v2;
 +use crate::local::{guided_fast, log_lum};
 +use crate::{for_rows, masks};
 +
@@ -6351,8 +6372,525 @@ index 000000000..8eae7f02f
 +        assert!(d_eye < d_cheek * 0.25, "eye stays put relative to cheek");
 +    }
 +}
+diff --git a/crates/pipeline/src/beauty/v2.rs b/crates/pipeline/src/beauty/v2.rs
+new file mode 100644
+index 000000000..b52af2e05
+--- /dev/null
++++ b/crates/pipeline/src/beauty/v2.rs
+@@ -0,0 +1,511 @@
++//! Beauty v2 (the `beauty` branch): when the dense face mesh is available, smoothing, whitening
++//! and face slimming work from the face's own shape instead of a colour guess.
++//!
++//! - Skin mask: the face outline (MediaPipe's oval) minus eyes, brows and lips, extended over the
++//!   neck and ears by a colour model learnt from that face's own skin (so coloured light, deep or
++//!   pale skin all work).
++//! - Smoothing: frequency separation on log luminance. The edge-aware base keeps the face's
++//!   shape, the mid band (blemishes, uneven tone, small spots) is mostly removed, the fine band
++//!   (pores) is kept; blotchy colour is evened out at a larger scale.
++//! - Whitening: a luminance lift weighted toward darker skin, slightly less yellow.
++//! - Slimming: the jawline points move toward the face's axis (most at the jaw angle, none at the
++//!   chin and ears) and a thin-plate spline carries the skin around them; features and the
++//!   surroundings stay anchored.
++//!
++//! Without a mesh (model not installed, face not found) the original stage runs unchanged.
++//! The GPU renders these on the host, so both renderers give the same result.
++
++use lightcraft_color::luminance_2020;
++use lightcraft_develop::DevelopSettings;
++use lightcraft_geom::Point;
++use lightcraft_raster::blur::gaussian;
++use lightcraft_raster::{Plane, Rgb32f};
++
++use super::{ExcludeFace, MAX_FACES, WarpFace, amounts, at, bilinear, exclude_weight, mesh_of, mul_limit, poly_sd, smoothstep, warp_src};
++use crate::geometry::Frame;
++use crate::local::{guided_fast, log_lum};
++use crate::{for_rows, masks};
++
++/// MediaPipe's face outline, round the face.
++pub const FACE_OVAL: [usize; 36] = [
++    10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58,
++    132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
++];
++/// The lower outline: image-left ear, jaw angle, chin, jaw angle, image-right ear.
++pub const JAW_LINE: [usize; 21] = [234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397, 288, 361, 323, 454];
++/// Points that must not move when the jaw is slimmed (nose, eye corners, mouth, forehead, chin).
++const ANCHORS: [usize; 9] = [1, 33, 263, 61, 291, 0, 17, 10, 152];
++
++/// One face's dense points in output pixels and its width (px).
++#[derive(Clone, Debug)]
++pub struct MeshFace {
++    pub pts: Vec<[f32; 2]>,
++    pub width: f32,
++}
++
++impl MeshFace {
++    fn oval(&self) -> Vec<[f32; 2]> {
++        FACE_OVAL.iter().map(|&i| at(&self.pts, i)).collect()
++    }
++    fn centre(&self) -> [f32; 2] {
++        let o = self.oval();
++        let n = o.len() as f32;
++        let s = o.iter().fold([0.0f32; 2], |a, q| [a[0] + q[0], a[1] + q[1]]);
++        [s[0] / n, s[1] / n]
++    }
++    fn height(&self) -> f32 {
++        let o = self.oval();
++        let (lo, hi) = o.iter().fold((f32::MAX, f32::MIN), |(a, b), q| (a.min(q[1]), b.max(q[1])));
++        (hi - lo).max(1.0)
++    }
++}
++
++/// The faces with a dense mesh, in the pixels of a `w × h` render of `frame`, largest first.
++pub fn mesh_faces(s: &DevelopSettings, frame: &Frame, w: usize, h: usize) -> Vec<MeshFace> {
++    let Some(faces) = s.beauty.faces.as_deref() else { return Vec::new() };
++    let to_out = frame.norm_to_out(w, h);
++    let p = |x: f64, y: f64| {
++        let o = to_out.apply(Point::new(x, y));
++        [o.x as f32, o.y as f32]
++    };
++    let mut out: Vec<MeshFace> = (0..faces.len())
++        .filter_map(|i| {
++            let pts = mesh_of(s, i, &p)?;
++            let (lo, hi) = FACE_OVAL.iter().map(|&k| at(&pts, k)[0]).fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
++            let width = hi - lo;
++            (width.is_finite() && width > 8.0 && pts.iter().flatten().all(|v| v.is_finite())).then_some(MeshFace { pts, width })
++        })
++        .collect();
++    out.sort_by(|a, b| b.width.total_cmp(&a.width));
++    out.truncate(MAX_FACES);
++    out
++}
++
++/// The colour the skin test compares (OkLab of the tone-mapped pixel, as `skin_weight`).
++fn skin_lab(c: [f32; 3], gain: f32) -> [f32; 3] {
++    lightcraft_color::perceptual::oklab_from_2020(masks::tonemap_for_select(c.map(|v| v * gain)))
++}
++
++fn inv3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
++    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
++        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++    if !det.is_finite() || det.abs() < 1e-30 {
++        return None;
++    }
++    let c = |r0: usize, c0: usize, r1: usize, c1: usize| m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
++    Some([
++        [c(1, 1, 2, 2) / det, -c(0, 1, 2, 2) / det, c(0, 1, 1, 2) / det],
++        [-c(1, 0, 2, 2) / det, c(0, 0, 2, 2) / det, -c(0, 0, 1, 2) / det],
++        [c(1, 0, 2, 1) / det, -c(0, 0, 2, 1) / det, c(0, 0, 1, 1) / det],
++    ])
++}
++
++/// The soft skin mask: each face's outline minus its features, extended over neck and ears by
++/// the face's own skin colour.
++pub fn skin_mask(img: &Rgb32f, gain: f32, faces: &[MeshFace], excludes: &[ExcludeFace]) -> Plane {
++    let (w, h) = (img.width, img.height);
++    let mut mask = Plane::new(w, h);
++    for f in faces {
++        let oval = f.oval();
++        let fw = f.width;
++        let fe = (fw * 0.01).max(0.75);
++        let ctr = f.centre();
++        let fh = f.height();
++        // the region looked at: the oval and the neck ellipse below it
++        let (ex, ey, erx, ery) = (ctr[0], ctr[1] + fh * 0.35, fw * 0.95, fh * 1.05);
++        let x0 = ((ex - erx * 1.25).floor().max(0.0) as usize).min(w);
++        let x1 = ((ex + erx * 1.25).ceil().max(0.0) as usize).min(w);
++        let y0 = ((ctr[1] - fh * 0.75).floor().max(0.0) as usize).min(h);
++        let y1 = ((ey + ery * 1.25).ceil().max(0.0) as usize).min(h);
++        if x1 <= x0 || y1 <= y0 {
++            continue;
++        }
++        let core = |x: usize, y: usize| {
++            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++            let inside = 1.0 - smoothstep(-fe, fe, poly_sd([px, py], &oval));
++            inside * (1.0 - exclude_weight(px, py, excludes)).clamp(0.0, 1.0)
++        };
++        // the face's skin colour: mean and covariance over the clear skin
++        let (mut n, mut sum, mut sq) = (0.0f64, [0.0f64; 3], [[0.0f64; 3]; 3]);
++        for y in (y0..y1).step_by(2) {
++            for x in (x0..x1).step_by(2) {
++                if core(x, y) > 0.9 {
++                    let l = skin_lab(img.data[y * w + x], gain).map(f64::from);
++                    if l.iter().all(|v| v.is_finite()) {
++                        n += 1.0;
++                        for i in 0..3 {
++                            sum[i] += l[i];
++                            for j in 0..3 {
++                                sq[i][j] += l[i] * l[j];
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        let model = (n > 50.0).then(|| {
++            let mu = sum.map(|v| v / n);
++            let mut cov = [[0.0f64; 3]; 3];
++            for i in 0..3 {
++                for j in 0..3 {
++                    cov[i][j] = sq[i][j] / n - mu[i] * mu[j];
++                }
++            }
++            // a floor on the spread: a very even face must still reach its own neck
++            cov[0][0] += 4e-4;
++            cov[1][1] += 1e-5;
++            cov[2][2] += 1e-5;
++            inv3(cov).map(|ic| (mu, ic))
++        });
++        let model = model.flatten();
++        for y in y0..y1 {
++            for x in x0..x1 {
++                let k = core(x, y);
++                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++                let ext = match &model {
++                    Some((mu, ic)) => {
++                        let (dx, dy) = ((px - ex) / erx, (py - ey) / ery);
++                        let near = 1.0 - smoothstep(0.8, 1.2, (dx * dx + dy * dy).sqrt());
++                        if near <= 0.0 {
++                            0.0
++                        } else {
++                            let l = skin_lab(img.data[y * w + x], gain).map(f64::from);
++                            let d = [l[0] - mu[0], l[1] - mu[1], l[2] - mu[2]];
++                            let mut md = 0.0;
++                            for i in 0..3 {
++                                for j in 0..3 {
++                                    md += d[i] * ic[i][j] * d[j];
++                                }
++                            }
++                            let colour = if md.is_finite() { (1.0 - (md.max(0.0).sqrt() - 2.0) / 2.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
++                            colour * near * (1.0 - exclude_weight(px, py, excludes)).clamp(0.0, 1.0)
++                        }
++                    }
++                    None => 0.0,
++                };
++                let v = k.max(ext);
++                let a = &mut mask.data[y * w + x];
++                *a = a.max(v);
++            }
++        }
++    }
++    let sigma = faces.first().map_or(1.0, |f| (f.width * 0.006).max(0.5));
++    if sigma > 0.6 { gaussian(&mask, sigma) } else { mask }
++}
++
++/// Smoothing and whitening with the mesh. Returns `false` (nothing done) when no face has a
++/// mesh: the caller then runs the original stage.
++pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], excludes: &[ExcludeFace], limit: Option<&Plane>) -> bool {
++    let Some((smooth, whiten)) = amounts(&s.beauty) else { return true };
++    let (w, h) = (img.width, img.height);
++    if faces.is_empty() || w < 4 || h < 4 {
++        return false;
++    }
++    let gain = (s.light.exposure as f32).exp2();
++    let gain = if gain.is_finite() { gain } else { 1.0 };
++    let fw = faces[0].width;
++    let mut mask = skin_mask(img, gain, faces, excludes);
++    mul_limit(&mut mask, limit);
++
++    let l = img.map(log_lum);
++    // frequency separation on log2 luminance
++    let dlog = if smooth > 0.0 {
++        let base = guided_fast(&l, (fw * 0.025).clamp(1.0, 96.0), 0.1);
++        let fine_sigma = (fw * 0.006).max(0.8);
++        let low = gaussian(&l, fine_sigma);
++        // the base itself without pore-scale detail, so the three bands add up exactly
++        let base = gaussian(&base, fine_sigma);
++        let (k_mid, k_fine) = (0.72 * smooth, 0.05 * smooth);
++        let mut d = Plane::new(w, h);
++        for_rows(&mut d.data, w, |y, row| {
++            for (x, v) in row.iter_mut().enumerate() {
++                let i = y * w + x;
++                let (li, bi, gi) = (l.data[i], base.data[i], low.data[i]);
++                let fine = li - gi;
++                let mid = gi - bi;
++                // small dark spots: the mid band well below its surroundings
++                let spot = ((-mid - 0.08) / 0.13).clamp(0.0, 1.0);
++                let new = bi + mid * (1.0 - k_mid) * (1.0 - spot * smooth) + fine * (1.0 - k_fine);
++                let dv = new - li;
++                *v = if dv.is_finite() { dv } else { 0.0 };
++            }
++        });
++        Some(d)
++    } else {
++        None
++    };
++    // blotchy colour evened out: the skin's chromaticity, averaged over the skin only
++    let even = (smooth > 0.0).then(|| {
++        let sigma = (fw * 0.05).clamp(1.0, 160.0);
++        let den = gaussian(&mask, sigma);
++        let ratio = |c: usize| {
++            let mut p = Plane::new(w, h);
++            for (i, v) in p.data.iter_mut().enumerate() {
++                let px = img.data[i];
++                let y = luminance_2020(px).max(1e-6);
++                *v = px[c] / y * mask.data[i];
++            }
++            gaussian(&p, sigma)
++        };
++        [ratio(0), ratio(1), ratio(2), den]
++    });
++
++    for_rows(&mut img.data, w, |y, row| {
++        for (x, c) in row.iter_mut().enumerate() {
++            let i = y * w + x;
++            let m = mask.data[i].clamp(0.0, 1.0);
++            if !(m > 0.0) {
++                continue;
++            }
++            let y0 = luminance_2020(*c).max(1e-6);
++            let mut q = c.map(|v| v / y0);
++            if let Some([r, g, b, den]) = &even {
++                let dn = den.data[i];
++                if dn > 1e-3 {
++                    let t = 0.6 * smooth * m;
++                    let qs = [r.data[i] / dn, g.data[i] / dn, b.data[i] / dn];
++                    for k in 0..3 {
++                        q[k] += (qs[k] - q[k]) * t;
++                    }
++                }
++            }
++            // whitening: more lift on darker skin, a little less yellow and saturated
++            let lp = skin_lab(*c, gain)[0];
++            let dark = ((0.85 - lp) / 0.5).clamp(0.0, 1.0);
++            let lift = whiten * 0.32 * (0.6 + 0.4 * dark);
++            let dl = dlog.as_ref().map_or(0.0, |d| d.data[i]);
++            let y1 = y0 * ((dl + lift) * m).exp2();
++            let desat = 0.05 * whiten * m;
++            let mut o = q.map(|v| y1 * (v + (1.0 - v) * desat));
++            o[0] *= 1.0 - 0.02 * whiten * m;
++            o[2] *= 1.0 + 0.08 * whiten * m;
++            if o.iter().all(|v| v.is_finite()) {
++                *c = o.map(|v| v.max(0.0));
++            }
++        }
++    });
++    true
++}
++
++/// A thin-plate spline through `src` with values `val` (2-D), evaluated with `eval`.
++struct Tps {
++    pts: Vec<[f64; 2]>,
++    w: Vec<[f64; 2]>,
++    a: [[f64; 2]; 3],
++}
++
++impl Tps {
++    fn kernel(r2: f64) -> f64 {
++        if r2 > 1e-12 { 0.5 * r2 * r2.ln() } else { 0.0 }
++    }
++    fn fit(pts: &[[f64; 2]], val: &[[f64; 2]]) -> Option<Tps> {
++        let n = pts.len();
++        let m = n + 3;
++        let mut a = vec![vec![0.0f64; m + 2]; m];
++        for i in 0..n {
++            for j in 0..n {
++                let (dx, dy) = (pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]);
++                a[i][j] = Self::kernel(dx * dx + dy * dy);
++            }
++            let row = [1.0, pts[i][0], pts[i][1]];
++            for k in 0..3 {
++                a[i][n + k] = row[k];
++                a[n + k][i] = row[k];
++            }
++            a[i][m] = val[i][0];
++            a[i][m + 1] = val[i][1];
++        }
++        // Gaussian elimination with partial pivoting
++        for col in 0..m {
++            let piv = (col..m).max_by(|&p, &q| a[p][col].abs().total_cmp(&a[q][col].abs()))?;
++            if a[piv][col].abs() < 1e-12 {
++                return None;
++            }
++            a.swap(col, piv);
++            for r in 0..m {
++                if r != col {
++                    let f = a[r][col] / a[col][col];
++                    if f != 0.0 {
++                        for k in col..m + 2 {
++                            a[r][k] -= f * a[col][k];
++                        }
++                    }
++                }
++            }
++        }
++        let sol = |r: usize| [a[r][m] / a[r][r], a[r][m + 1] / a[r][r]];
++        let w: Vec<[f64; 2]> = (0..n).map(sol).collect();
++        let aff = [sol(n), sol(n + 1), sol(n + 2)];
++        w.iter().chain(aff.iter()).flatten().all(|v| v.is_finite()).then(|| Tps { pts: pts.to_vec(), w, a: aff })
++    }
++    fn eval(&self, x: f64, y: f64) -> [f64; 2] {
++        let mut o = [self.a[0][0] + self.a[1][0] * x + self.a[2][0] * y, self.a[0][1] + self.a[1][1] * x + self.a[2][1] * y];
++        for (p, w) in self.pts.iter().zip(&self.w) {
++            let (dx, dy) = (x - p[0], y - p[1]);
++            let k = Self::kernel(dx * dx + dy * dy);
++            o[0] += w[0] * k;
++            o[1] += w[1] * k;
++        }
++        o
++    }
++}
++
++/// One face's jaw displacement sampled on a coarse grid (output px → how far content moved).
++struct JawField {
++    x0: f32,
++    y0: f32,
++    step: f32,
++    nx: usize,
++    ny: usize,
++    d: Vec<[f32; 2]>,
++}
++
++impl JawField {
++    fn of(f: &MeshFace, amount: f32) -> Option<JawField> {
++        let p = |i: usize| at(&f.pts, i);
++        let top = {
++            let (a, b) = (p(10), p(168));
++            [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
++        };
++        let chin = p(152);
++        let ax = [chin[0] - top[0], chin[1] - top[1]];
++        let len = ax[0].hypot(ax[1]);
++        if !(len > 1.0) {
++            return None;
++        }
++        let ax = [ax[0] / len, ax[1] / len];
++        let nrm = [ax[1], -ax[0]];
++        let mut src: Vec<[f64; 2]> = Vec::new();
++        let mut val: Vec<[f64; 2]> = Vec::new();
++        let n = JAW_LINE.len() as f32 - 1.0;
++        for (k, &idx) in JAW_LINE.iter().enumerate() {
++            let q = p(idx);
++            let rel = [q[0] - top[0], q[1] - top[1]];
++            let side = rel[0] * nrm[0] + rel[1] * nrm[1];
++            let u = ((k as f32 / n) - 0.5).abs() * 2.0; // 1 at the ears, 0 at the chin
++            let wgt = (std::f32::consts::PI * (1.0 - u)).sin().max(0.0).powf(0.8);
++            let inward = -side * amount * 0.09 * wgt;
++            let up = -side.abs() * amount * 0.02 * wgt;
++            src.push([q[0] as f64, q[1] as f64]);
++            val.push([(nrm[0] * inward + ax[0] * up) as f64, (nrm[1] * inward + ax[1] * up) as f64]);
++        }
++        let ctr = f.centre();
++        for idx in ANCHORS {
++            let q = p(idx);
++            if !src.iter().any(|s| (s[0] - q[0] as f64).abs() < 0.5 && (s[1] - q[1] as f64).abs() < 0.5) {
++                src.push([q[0] as f64, q[1] as f64]);
++                val.push([0.0, 0.0]);
++            }
++        }
++        let ring = f.width * 1.15;
++        for k in 0..24 {
++            let a = std::f32::consts::TAU * k as f32 / 24.0;
++            src.push([(ctr[0] + a.cos() * ring) as f64, (ctr[1] + a.sin() * ring) as f64]);
++            val.push([0.0, 0.0]);
++        }
++        let tps = Tps::fit(&src, &val)?;
++        let step = (f.width / 48.0).max(2.0);
++        let r = f.width * 1.2;
++        let (x0, y0) = (ctr[0] - r, ctr[1] - r);
++        let nx = (2.0 * r / step).ceil() as usize + 2;
++        let ny = nx;
++        let mut d = Vec::with_capacity(nx * ny);
++        for j in 0..ny {
++            for i in 0..nx {
++                let (x, y) = (x0 + i as f32 * step, y0 + j as f32 * step);
++                let rr = (x - ctr[0]).hypot(y - ctr[1]) / ring;
++                let fade = ((1.1 - rr) / 0.25).clamp(0.0, 1.0);
++                let v = tps.eval(x as f64, y as f64);
++                d.push([v[0] as f32 * fade, v[1] as f32 * fade]);
++            }
++        }
++        Some(JawField { x0, y0, step, nx, ny, d })
++    }
++    fn at(&self, x: f32, y: f32) -> [f32; 2] {
++        let fx = (x - self.x0) / self.step;
++        let fy = (y - self.y0) / self.step;
++        if !(fx >= 0.0 && fy >= 0.0) || fx >= (self.nx - 1) as f32 || fy >= (self.ny - 1) as f32 {
++            return [0.0, 0.0];
++        }
++        let (i, j) = (fx as usize, fy as usize);
++        let (tx, ty) = (fx - i as f32, fy - j as f32);
++        let g = |i: usize, j: usize| self.d[j * self.nx + i];
++        let (a, b, c, d) = (g(i, j), g(i + 1, j), g(i, j + 1), g(i + 1, j + 1));
++        std::array::from_fn(|k| {
++            let top = a[k] + (b[k] - a[k]) * tx;
++            let bot = c[k] + (d[k] - c[k]) * tx;
++            top + (bot - top) * ty
++        })
++    }
++}
++
++/// Face slimming (along the jawline) and eye enlarging with the mesh. Returns `false` when no
++/// face has a mesh: the caller then runs the original warp.
++pub fn warp(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], eyes: &[WarpFace], limit: Option<&Plane>) -> bool {
++    let Some((k_eye, _)) = super::warp_amounts(&s.beauty) else { return true };
++    let (w, h) = (img.width, img.height);
++    if faces.is_empty() || w < 2 || h < 2 {
++        return false;
++    }
++    let slim = if s.beauty.slim.is_finite() { (s.beauty.slim / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
++    let fields: Vec<JawField> = if slim > 0.0 { faces.iter().filter_map(|f| JawField::of(f, slim)).collect() } else { Vec::new() };
++    if fields.is_empty() && k_eye <= 0.0 {
++        return true;
++    }
++    let src = img.clone();
++    for_rows(&mut img.data, w, |y, row| {
++        for (x, c) in row.iter_mut().enumerate() {
++            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++            let (mut sx, mut sy) = if k_eye > 0.0 { warp_src(px, py, eyes, k_eye, 0.0) } else { (px, py) };
++            for f in &fields {
++                let d = f.at(px, py);
++                sx -= d[0];
++                sy -= d[1];
++            }
++            let m = limit.map_or(1.0, |l| l.data.get(y * w + x).copied().unwrap_or(0.0));
++            let (sx, sy) = (px + (sx - px) * m, py + (sy - py) * m);
++            if (sx != px || sy != py) && sx.is_finite() && sy.is_finite() {
++                *c = bilinear(&src, sx, sy);
++            }
++        }
++    });
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn thin_plate_spline_passes_through_its_points() {
++        let pts = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [10.0, 10.0], [5.0, 5.0]];
++        let val = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.5, -2.0]];
++        let t = Tps::fit(&pts, &val).expect("solvable");
++        for (p, v) in pts.iter().zip(&val) {
++            let o = t.eval(p[0], p[1]);
++            assert!((o[0] - v[0]).abs() < 1e-6 && (o[1] - v[1]).abs() < 1e-6, "{p:?}: {o:?}");
++        }
++    }
++
++    #[test]
++    fn without_a_mesh_the_original_stage_runs() {
++        let mut img = Rgb32f::from_fn(32, 32, |_, _| [0.3, 0.2, 0.15]);
++        let mut s = DevelopSettings::default();
++        s.beauty.smooth = 60.0;
++        s.beauty.slim = 60.0;
++        assert!(!apply(&mut img, &s, &[], &[], None));
++        assert!(!warp(&mut img, &s, &[], &[], None));
++    }
++
++    #[test]
++    fn inverse_of_a_covariance() {
++        let m = [[2.0, 0.5, 0.0], [0.5, 1.0, 0.2], [0.0, 0.2, 3.0]];
++        let i = inv3(m).unwrap();
++        for r in 0..3 {
++            for c in 0..3 {
++                let v: f64 = (0..3).map(|k| m[r][k] * i[k][c]).sum();
++                assert!((v - if r == c { 1.0 } else { 0.0 }).abs() < 1e-12);
++            }
++        }
++    }
++}
 diff --git a/crates/pipeline/src/lib.rs b/crates/pipeline/src/lib.rs
-index ca85b409f..adc4b5bea 100644
+index ca85b409f..d2303cb38 100644
 --- a/crates/pipeline/src/lib.rs
 +++ b/crates/pipeline/src/lib.rs
 @@ -24,6 +24,7 @@
@@ -6416,14 +6954,18 @@ index ca85b409f..adc4b5bea 100644
      ));
      let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
      let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail].map(f64::to_bits), detail_scale.to_bits()));
-@@ -806,6 +853,21 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
+@@ -806,6 +853,28 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                  colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
              }
              local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
 +            let limit = beauty::limit_mask(s, frame, w, h, &img, plan.mattes.as_deref());
 +            let faces = beauty::faces_for(s, frame, w, h);
 +            let excludes = beauty::exclude_faces(s, frame, w, h);
-+            beauty::apply(&mut img, s, px_per_long as f32, faces.as_deref(), &excludes, limit.as_ref());
++            // v2 (the face mesh): mesh-driven mask, frequency separation, jawline slimming
++            let meshes = beauty::v2::mesh_faces(s, frame, w, h);
++            if !beauty::v2::apply(&mut img, s, &meshes, &excludes, limit.as_ref()) {
++                beauty::apply(&mut img, s, px_per_long as f32, faces.as_deref(), &excludes, limit.as_ref());
++            }
 +            beauty::makeup(
 +                &mut img,
 +                s,
@@ -6434,7 +6976,10 @@ index ca85b409f..adc4b5bea 100644
 +                limit.as_ref(),
 +            );
 +            beauty::eye_makeup(&mut img, s, &beauty::eye_faces(s, frame, w, h), limit.as_ref());
-+            beauty::warp(&mut img, s, &beauty::warp_faces(s, frame, w, h), limit.as_ref());
++            let warp_faces = beauty::warp_faces(s, frame, w, h);
++            if !beauty::v2::warp(&mut img, s, &meshes, &warp_faces, limit.as_ref()) {
++                beauty::warp(&mut img, s, &warp_faces, limit.as_ref());
++            }
              lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
              Arc::new(img)
          }

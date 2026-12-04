@@ -13,8 +13,19 @@ if (-not $admin) {
     $a = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
     if ($Restore) { $a += "-Restore" }
     if ($Target) { $a += @("-Target", "`"$Target`"") }
-    Start-Process powershell -Verb RunAs -ArgumentList $a
-    exit 0
+    $p = Start-Process powershell -Verb RunAs -ArgumentList $a -Wait -PassThru
+    # Loupedeck: set up as this user (it lives in this user's profile), after the exe is in place
+    $ld = Join-Path $env:USERPROFILE "LoupedeckLightCraft"
+    $helper = Join-Path $here "official_lightcraft.ps1"
+    if (-not $Restore -and $p.ExitCode -eq 0 -and (Test-Path $ld) -and (Test-Path $helper)) {
+        Write-Host ""
+        Write-Host "設定 Loupedeck 指向美顏版…"
+        $cfg = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $helper, "-Action", "Configure", "-KitRoot", $here)
+        if ($Target) { $cfg += @("-TargetDir", $Target) }
+        & powershell @cfg
+        Read-Host "按 Enter 結束"
+    }
+    exit $p.ExitCode
 }
 
 if (Get-Process -Name lightcraft -ErrorAction SilentlyContinue) { Fail "LightCraft 仍在執行，請先自行關閉再重新執行。" }

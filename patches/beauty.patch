@@ -1,8 +1,8 @@
 diff --git a/apps/lightcraft-cli/src/main.rs b/apps/lightcraft-cli/src/main.rs
-index 79c0a4ab1..54fb5cb5b 100644
+index 7e5a539c0..60fb08ff9 100644
 --- a/apps/lightcraft-cli/src/main.rs
 +++ b/apps/lightcraft-cli/src/main.rs
-@@ -847,6 +847,7 @@ fn render(args: &[String]) -> Result<(), String> {
+@@ -885,6 +885,7 @@ fn render(args: &[String]) -> Result<(), String> {
          return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)"));
      }
      let mut s = file_session();
@@ -804,7 +804,7 @@ index 000000000..7469e72a0
 +    }
 +}
 diff --git a/crates/develop/src/controls.rs b/crates/develop/src/controls.rs
-index 7ed12a4d3..f51302e8b 100644
+index 6aafee430..2a0562bb4 100644
 --- a/crates/develop/src/controls.rs
 +++ b/crates/develop/src/controls.rs
 @@ -31,6 +31,7 @@ pub enum Section {
@@ -823,7 +823,7 @@ index 7ed12a4d3..f51302e8b 100644
          }
      }
  }
-@@ -253,6 +255,53 @@ controls! {
+@@ -309,6 +311,53 @@ controls! {
      "effects.texture" => effects.texture, "Texture", Effects, -100, 100, 0, 1, 0, Centered;
      "effects.clarity" => effects.clarity, "Clarity", Effects, -100, 100, 0, 1, 0, Centered;
      "effects.dehaze" => effects.dehaze, "Dehaze", Effects, -100, 100, 0, 1, 0, Centered;
@@ -878,7 +878,7 @@ index 7ed12a4d3..f51302e8b 100644
      "vignette.midpoint" => vignette.midpoint, "Midpoint", Vignette, 0, 100, 50, 1, 0, Plain;
      "vignette.roundness" => vignette.roundness, "Roundness", Vignette, -100, 100, 0, 1, 0, Centered;
 diff --git a/crates/develop/src/lib.rs b/crates/develop/src/lib.rs
-index 32c2056db..20585f19f 100644
+index a2423ae2c..4b175f787 100644
 --- a/crates/develop/src/lib.rs
 +++ b/crates/develop/src/lib.rs
 @@ -6,13 +6,15 @@
@@ -892,13 +892,13 @@ index 32c2056db..20585f19f 100644
  pub mod settings;
  
 +pub use beauty::{MeshPin, DEFAULT_MESH_PINS, MAX_MESH_PINS, Beauty, BeautyStroke, EyeshadowStyle, FaceAdjust, FaceMarks, FaceMesh, FaceParse, LashStyle, LinerColor, MESH_FOV, MESH_IRIS_POINTS, MESH_POINTS, MESH_POSE_KEYS, is_mesh};
- pub use controls::{CONTROLS, ControlSpec, Section, Track};
+ pub use controls::{CONTROLS, ControlSpec, KelvinScale, Section, Track};
 -pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
 +pub use presets::{Preset, SettingsGroup, apply_beauty, extract_beauty, apply_partial, extract_groups, preset_settings};
  pub use segmask::{SegMask, with_grid_interner};
  pub use settings::*;
  
-@@ -197,7 +199,7 @@ impl DevelopSettings {
+@@ -233,7 +235,7 @@ impl DevelopSettings {
      /// Calibration the pipeline switches off where it applies them. Borrowed when every section is on.
      pub fn effective(&self) -> std::borrow::Cow<'_, DevelopSettings> {
          let off = |section: &str| !self.section_enabled(section);
@@ -907,7 +907,7 @@ index 32c2056db..20585f19f 100644
              return std::borrow::Cow::Borrowed(self);
          }
          let mut d = self.clone();
-@@ -214,6 +216,51 @@ impl DevelopSettings {
+@@ -250,6 +252,51 @@ impl DevelopSettings {
          if off("detail") {
              d.reset_section(Section::Detail);
          }
@@ -960,10 +960,10 @@ index 32c2056db..20585f19f 100644
      }
  
 diff --git a/crates/develop/src/presets.rs b/crates/develop/src/presets.rs
-index 5374b36ac..7e03fc4b9 100644
+index 1f9314287..397d2f5f1 100644
 --- a/crates/develop/src/presets.rs
 +++ b/crates/develop/src/presets.rs
-@@ -172,6 +172,17 @@ pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
+@@ -236,6 +236,17 @@ pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
      out
  }
  
@@ -982,10 +982,10 @@ index 5374b36ac..7e03fc4b9 100644
  pub fn deep_merge(base: &mut Value, patch: &Value) {
      match (base, patch) {
 diff --git a/crates/develop/src/settings.rs b/crates/develop/src/settings.rs
-index f3a521486..6404887c1 100644
+index 27d5e8d66..2c6f6c2c6 100644
 --- a/crates/develop/src/settings.rs
 +++ b/crates/develop/src/settings.rs
-@@ -232,6 +232,12 @@ pub struct DevelopSettings {
+@@ -267,6 +267,12 @@ pub struct DevelopSettings {
      /// is the identity).
      #[serde(skip_serializing_if = "ChannelMixer::is_identity")]
      pub channel_mixer: ChannelMixer,
@@ -998,7 +998,7 @@ index f3a521486..6404887c1 100644
      /// Section on/off toggles (the "eye" buttons on panel headers): section id → enabled.
      pub disabled_sections: Vec<String>,
  }
-@@ -268,6 +274,8 @@ impl Default for DevelopSettings {
+@@ -304,6 +310,8 @@ impl Default for DevelopSettings {
              enhance: Enhance::default(),
              calibration: Calibration::default(),
              channel_mixer: ChannelMixer::default(),
@@ -1007,7 +1007,7 @@ index f3a521486..6404887c1 100644
              disabled_sections: Vec::new(),
          }
      }
-@@ -435,6 +443,48 @@ pub struct NegativeMeasurement {
+@@ -581,6 +589,48 @@ pub struct NegativeMeasurement {
      pub balance: [f64; 3],
  }
  
@@ -1075,18 +1075,18 @@ index 5137ee9fd..b3c6a0a48 100644
              Ok(entries) => {
                  embedded = entries.lines().count();
 diff --git a/crates/engine/src/cmd.rs b/crates/engine/src/cmd.rs
-index 8e389db92..9b137fc14 100644
+index 9a7ad1d05..7bdf4de0f 100644
 --- a/crates/engine/src/cmd.rs
 +++ b/crates/engine/src/cmd.rs
-@@ -18,6 +18,7 @@ mod develop;
- pub(crate) use develop::{prepare_photo_for_wb_partial, wb_partial_names_one_field};
+@@ -19,6 +19,7 @@ mod develop;
+ pub(crate) use develop::{paste_items, pasted, prepare_photo_for_wb_partial, preset_keeps_wb_numbers, wb_partial_names_one_field};
  mod edit;
  mod export;
 +pub(crate) mod beauty_faces;
  pub(crate) mod face_detect;
  mod face_models;
  mod face_recognize;
-@@ -137,6 +138,10 @@ pub fn can_undo(s: &Session) -> std::result::Result<(), String> {
+@@ -158,6 +159,10 @@ pub fn can_undo(s: &Session) -> std::result::Result<(), String> {
  pub fn can_redo(s: &Session) -> std::result::Result<(), String> {
      if s.redo.is_empty() { Err("nothing to redo".into()) } else { Ok(()) }
  }
@@ -1097,14 +1097,14 @@ index 8e389db92..9b137fc14 100644
  pub fn has_clipboard(s: &Session) -> std::result::Result<(), String> {
      has_selection(s)?;
      if s.clipboard.is_none() { Err("no settings copied".into()) } else { Ok(()) }
-@@ -198,6 +203,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
+@@ -224,6 +229,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
          v.extend(aidefringe::specs());
          v.extend(face_models::specs());
          v.extend(face_detect::specs());
 +        v.extend(beauty_faces::specs());
          v.extend(face_recognize::specs());
          v.extend(focus::specs());
-         v.extend(activity::specs());
+         v.extend(folder_metadata::specs());
 diff --git a/crates/engine/src/cmd/beauty_faces.rs b/crates/engine/src/cmd/beauty_faces.rs
 new file mode 100644
 index 000000000..31b5ee3a7
@@ -1737,7 +1737,7 @@ index 000000000..31b5ee3a7
 +    ]
 +}
 diff --git a/crates/engine/src/cmd/face_models.rs b/crates/engine/src/cmd/face_models.rs
-index dc7bbe0ee..4ac998322 100644
+index 6c4dc16d5..fd0d3b500 100644
 --- a/crates/engine/src/cmd/face_models.rs
 +++ b/crates/engine/src/cmd/face_models.rs
 @@ -264,8 +264,8 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
@@ -1751,7 +1751,7 @@ index dc7bbe0ee..4ac998322 100644
      }
      manifest::validate(&m).map_err(|e| bad(c, e.to_string()))?;
      if !acknowledged {
-@@ -419,6 +419,18 @@ fn self_test(path: &Path, m: &ModelManifest) -> std::result::Result<Value, Strin
+@@ -423,6 +423,18 @@ fn self_test(path: &Path, m: &ModelManifest) -> std::result::Result<Value, Strin
          detector.detect(&[0u8; 12], 2, 2, &lightcraft_faces::yunet::Options::default()).map_err(|e| e.to_string())?;
          return Ok(json!({"ok": true}));
      }
@@ -1771,19 +1771,19 @@ index dc7bbe0ee..4ac998322 100644
      let t = embedder.self_test();
      if !t.ok {
 diff --git a/crates/engine/src/cmd/query.rs b/crates/engine/src/cmd/query.rs
-index 43e521be2..21f2cc68c 100644
+index e8f431d84..79d93050b 100644
 --- a/crates/engine/src/cmd/query.rs
 +++ b/crates/engine/src/cmd/query.rs
-@@ -271,6 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
+@@ -407,6 +407,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  "undo": s.undo.last().map(|u| u.label.clone()),
                  "redo": s.redo.last().map(|u| u.label.clone()),
                  "clipboard": s.clipboard.is_some(),
 +                "beautyClipboard": s.has_beauty_clip(),
              }))
          }),
-         cmd!(read "photo.allMetadata", "All Metadata", [], None, "{id?} → {exif: [{group, tag, name, value}], xmp: [{name, value}]} — every EXIF / TIFF / GPS tag of the file and its XMP properties", always, |s, p| {
+         cmd!(read "photo.allMetadata", "All Metadata", [], None, "{id?} → {catalog: [{name, value}], exif: [{group, tag, name, value}], xmp: [{name, value}], note?} — the values saved in the catalog, every EXIF / TIFF / GPS tag of the file and its XMP properties; a file that can't be read gives the catalog values and a note", always, |s, p| {
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 4d155a0a3..f5c067e2d 100644
+index 9fb745e25..916be780a 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
 @@ -5,7 +5,7 @@
@@ -1795,7 +1795,7 @@ index 4d155a0a3..f5c067e2d 100644
  //! of decoded source proxies. Rendering is done by [`RenderJob`]s that are `Send` so frontends can
  //! run them off the UI thread.
  #![forbid(unsafe_code)]
-@@ -38,6 +38,10 @@ pub mod display;
+@@ -40,6 +40,10 @@ pub mod display;
  pub mod doc_path;
  mod errors;
  pub mod export;
@@ -1806,7 +1806,7 @@ index 4d155a0a3..f5c067e2d 100644
  pub mod face_download;
  pub mod face_tiles;
  #[cfg(not(target_arch = "wasm32"))]
-@@ -386,6 +390,8 @@ pub struct Session {
+@@ -719,6 +723,8 @@ pub struct Session {
      pub(crate) focus_scan: focus_scan::FocusScan,
      /// Copied develop settings (partial JSON) for Paste.
      pub clipboard: Option<Value>,
@@ -1815,7 +1815,7 @@ index 4d155a0a3..f5c067e2d 100644
      /// The folder on disk the [`LibrarySource::Folder`] view browses.
      pub browse: Option<Browse>,
      /// The folder the [`LibrarySource::LibraryFolder`] view shows: the library's photos imported
-@@ -633,6 +639,7 @@ impl Session {
+@@ -989,6 +995,7 @@ impl Session {
              #[cfg(not(target_arch = "wasm32"))]
              focus_scan: Default::default(),
              clipboard: None,
@@ -1823,7 +1823,7 @@ index 4d155a0a3..f5c067e2d 100644
              meta_clipboard: None,
              browse: None,
              library_folder: None,
-@@ -2008,6 +2015,24 @@ impl Session {
+@@ -3447,6 +3454,24 @@ impl Session {
      /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].
      /// An `ids` or `id` that is there but isn't photo ids is an error, never the selection or part of the list
      /// (issue #1506): a mistyped target mustn't turn a command meant for one photo into one for every selected photo.
@@ -1849,10 +1849,10 @@ index 4d155a0a3..f5c067e2d 100644
          let invalid = |what: &str| EngineError::BadParams { cmd: String::new(), msg: format!("`{what}` must be photo ids (whole numbers)") };
          match p.get("ids") {
 diff --git a/crates/engine/src/media/render.rs b/crates/engine/src/media/render.rs
-index bc1a575a5..28d111d51 100644
+index 8c3286874..805e4f3ec 100644
 --- a/crates/engine/src/media/render.rs
 +++ b/crates/engine/src/media/render.rs
-@@ -449,7 +449,7 @@ impl RenderJob {
+@@ -556,7 +556,7 @@ impl RenderJob {
                      st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                  }
                  let src = corrected.as_ref().unwrap_or(src);
@@ -1861,11 +1861,11 @@ index bc1a575a5..28d111d51 100644
                  if let Some(input) = self.curve_input {
                      // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
                      let rendered = lightcraft_pipeline::curve_input::render(src, &info, &self.settings, &self.request, self.stages.as_deref(), input);
-@@ -477,7 +477,14 @@ impl RenderJob {
-                 // a clipping preview tests sRGB values, like the histogram: rendered in sRGB, then
-                 // converted for the display below
-                 let clip_view = self.request.overlay.is_clipping();
--                let request = if clip_view { RenderRequest { display: None, ..self.request } } else { self.request };
+@@ -585,7 +585,14 @@ impl RenderJob {
+                 // classifies hues from them. Converting from sRGB below keeps the range consistent
+                 // across displays, but clips colours outside sRGB for the duration of the preview.
+                 let srgb_view = self.request.overlay.works_in_srgb();
+-                let request = if srgb_view { RenderRequest { display: None, ..self.request } } else { self.request };
 +                #[cfg(windows)]
 +                let reflection = self.settings.active_reflection(self.request.apply_crop)
 +                    .filter(|_| self.request.overlay == lightcraft_pipeline::Overlay::None && self.request.proof.is_none());
@@ -1873,22 +1873,22 @@ index bc1a575a5..28d111d51 100644
 +                let correct_reflection = reflection.is_some();
 +                #[cfg(not(windows))]
 +                let correct_reflection = false;
-+                let request = if clip_view || correct_reflection { RenderRequest { display: None, ..self.request } } else { self.request };
++                let request = if srgb_view || correct_reflection { RenderRequest { display: None, ..self.request } } else { self.request };
                  if let Err(e) = lightcraft_pipeline::check_brush_budget(src, &info, &self.settings, &request) {
                      return RenderResult {
                          request_id: self.request_id,
-@@ -496,7 +503,7 @@ impl RenderJob {
-                 }
-                 let pixels_needed =
-                     self.cache.is_some() || self.display.is_some() || (self.view_cache.is_some() && self.request.quality == Quality::Full);
+@@ -605,7 +612,7 @@ impl RenderJob {
+                 let pixels_needed = self.cache.is_some()
+                     || (self.view_cache.is_some() && self.request.quality == Quality::Full)
+                     || (self.display.is_some() && self.slide.is_some());
 -                let frame = (self.on_screen && !pixels_needed && gpu)
 +                let frame = (self.on_screen && !pixels_needed && gpu && !correct_reflection)
-                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref()));
-                 let (mut rendered, gpu_fallback) = match frame {
-                     Some(OnScreen::Frame(frame, histogram)) => {
-@@ -522,6 +529,12 @@ impl RenderJob {
-                     Some(OnScreen::Pixels(r)) => (r, None),
-                     None => develop_reporting(src, &info, &self.settings, &request, self.stages.as_deref(), gpu),
+                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref(), self.display.as_deref()))
+                     .flatten();
+                 let mut gpu_allowed = true;
+@@ -657,6 +664,12 @@ impl RenderJob {
+                     Some(OnScreen::Pixels(r, fallback)) => (r, fallback),
+                     None => develop_reporting(src, &info, &self.settings, &request, self.stages.as_deref(), gpu && gpu_allowed),
                  };
 +                #[cfg(windows)]
 +                if let Some(edit) = reflection
@@ -1899,7 +1899,7 @@ index bc1a575a5..28d111d51 100644
                  // for a display profile: the image goes to the display's values, the histogram
                  // and the cached view preview stay sRGB
                  let mut srgb = None;
-@@ -537,7 +550,15 @@ impl RenderJob {
+@@ -672,7 +685,15 @@ impl RenderJob {
                      }
                      (Some(d), Some(_)) => {
                          let keep = self.view_cache.is_some() && self.request.quality == Quality::Full;
@@ -1917,10 +1917,10 @@ index bc1a575a5..28d111d51 100644
                          if let Some(h) = h.filter(|_| rendered.histogram.hdr.is_none()) {
                              rendered.histogram = h;
 diff --git a/crates/engine/src/media/session.rs b/crates/engine/src/media/session.rs
-index c5b598c19..1b7ab6d21 100644
+index f98925664..cf1ace2c8 100644
 --- a/crates/engine/src/media/session.rs
 +++ b/crates/engine/src/media/session.rs
-@@ -55,6 +55,8 @@ impl crate::Session {
+@@ -157,6 +157,8 @@ impl crate::Session {
      ) -> Option<RenderJob> {
          let p = self.catalog.photo(id)?.clone();
          let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
@@ -1929,7 +1929,7 @@ index c5b598c19..1b7ab6d21 100644
          let level = SourceLevel::for_size(if thumb_bucket.is_some() {
              max_w.max(max_h) // (grid thumbnails of tight crops stay cheap)
          } else {
-@@ -98,6 +100,9 @@ impl crate::Session {
+@@ -202,6 +204,9 @@ impl crate::Session {
              let mut k = Hasher128::new();
              k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
              with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
@@ -1939,36 +1939,36 @@ index c5b598c19..1b7ab6d21 100644
              // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
              if salt != 0 {
                  k.u64(salt);
-@@ -156,7 +161,8 @@ impl crate::Session {
+@@ -264,7 +269,8 @@ impl crate::Session {
          let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
          // the source as these settings develop it: another camera profile (or none) decodes anew
          let mut p = (**self.catalog.photo(id)?).clone();
 -        job.settings = Arc::new(settings.clone());
 +        let settings_arc = Arc::new(settings.clone());
 +        job.settings = crate::cmd::beauty_faces::with_faces(self, id, &settings_arc).unwrap_or(settings_arc);
-         let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level);
+         let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level, true);
          job.source = source;
          p.develop = job.settings.clone();
-@@ -205,6 +211,9 @@ impl crate::Session {
+@@ -315,6 +321,9 @@ impl crate::Session {
              .u64(edge as u64)
              .u64(RENDER_CACHE_VERSION);
          with_process(&mut k, settings).u64(crate::camera_profiles::cache_key());
 +        if settings.beauty.active() {
 +            k.str("beauty-mask-v2");
 +        }
-         if profile_salt != 0 {
-             k.str("dcp").u64(profile_salt);
-         }
-@@ -240,6 +249,8 @@ impl crate::Session {
-         if denoise_salt != 0 {
-             ck = Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish();
-         }
+         salt_profile(&mut k, profile_salt);
+         let lens = super::quick::lens_key(p);
+         if lens != 0 {
+@@ -351,6 +360,8 @@ impl crate::Session {
+         };
+         let ck = denoised(Self::with_smart_wb(base, smart_wb));
+         let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), view: None };
 +        // the beauty branch: the photo's faces
 +        let settings = crate::cmd::beauty_faces::with_faces(self, id, &settings).unwrap_or(settings);
          Some(RenderJob {
              request_id: 0,
              cache_generation: self.media.rendered.generation(),
-@@ -370,6 +381,9 @@ impl crate::Session {
+@@ -508,6 +519,9 @@ impl crate::Session {
          let mut k = Hasher128::new();
          k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
          with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
@@ -1978,7 +1978,7 @@ index c5b598c19..1b7ab6d21 100644
          if salt != 0 {
              k.u64(salt);
          }
-@@ -434,6 +448,11 @@ impl crate::Session {
+@@ -578,6 +592,11 @@ impl crate::Session {
          before: bool,
      ) -> Option<RenderJob> {
          let mut job = self.render_job(id, full_w, full_h, before, apply_crop)?;
@@ -2477,7 +2477,7 @@ index 000000000..944665452
 +    }
 +}
 diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
-index 5c56c66a9..e8302151d 100644
+index 0a2ff07c0..b516d1d06 100644
 --- a/crates/engine/src/tests.rs
 +++ b/crates/engine/src/tests.rs
 @@ -11,6 +11,7 @@ mod album_remove;
@@ -2581,10 +2581,10 @@ index 000000000..449046b27
 +    assert!((out.beauty.smooth - 10.0).abs() < 1e-9);
 +}
 diff --git a/crates/faces/src/graph.rs b/crates/faces/src/graph.rs
-index a5a22d262..4e96ec27b 100644
+index be2da7713..05d903b35 100644
 --- a/crates/faces/src/graph.rs
 +++ b/crates/faces/src/graph.rs
-@@ -26,6 +26,8 @@ pub enum Attr {
+@@ -29,6 +29,8 @@ pub enum Attr {
      Str(String),
      Ints(Vec<i64>),
      Floats(Vec<f32>),
@@ -2593,7 +2593,7 @@ index a5a22d262..4e96ec27b 100644
      /// A kind we do not read (a tensor, a sub-graph…).
      Other,
  }
-@@ -112,6 +114,7 @@ fn attribute(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<(String, Attr)>
+@@ -115,6 +117,7 @@ fn attribute(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<(String, Attr)>
      let (mut name, mut kind) = (String::new(), 0u64);
      let (mut i, mut f, mut s) = (0i64, 0f32, String::new());
      let (mut ints, mut floats): (Vec<u64>, Vec<f32>) = (Vec::new(), Vec::new());
@@ -2601,7 +2601,7 @@ index a5a22d262..4e96ec27b 100644
      while let Some((n, f_)) = w.next(end)? {
          match (n, f_) {
              (1, Wire::Len { start, end: e }) => {
-@@ -149,6 +152,12 @@ fn attribute(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<(String, Attr)>
+@@ -152,6 +155,12 @@ fn attribute(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<(String, Attr)>
                  }
                  ints.push(v);
              }
@@ -2614,7 +2614,7 @@ index a5a22d262..4e96ec27b 100644
              (20, Wire::Varint(v)) => kind = v,
              (_, Wire::Len { end: e, .. }) => w.seek_to(e)?,
              _ => {}
-@@ -161,6 +170,7 @@ fn attribute(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<(String, Attr)>
+@@ -164,6 +173,7 @@ fn attribute(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<(String, Attr)>
          3 => Attr::Str(s),
          6 => Attr::Floats(floats),
          7 => Attr::Ints(ints),
@@ -2622,7 +2622,7 @@ index a5a22d262..4e96ec27b 100644
          _ => Attr::Other,
      };
      Ok((name, value))
-@@ -207,7 +217,8 @@ fn node(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<Node> {
+@@ -216,7 +226,8 @@ fn node(w: &mut Walker<Cursor<&[u8]>>, end: u64, attr_budget: &mut usize) -> Res
  }
  
  /// A weight tensor (`TensorProto`): its name, shape and float32 or int64 values.
@@ -2632,7 +2632,7 @@ index a5a22d262..4e96ec27b 100644
      let (mut name, mut dtype) = (String::new(), 0u64);
      let mut dims: Vec<u64> = Vec::new();
      let mut raw: Option<&[u8]> = None;
-@@ -311,7 +322,7 @@ fn tensor(w: &mut Walker<Cursor<&[u8]>>, end: u64, budget: &mut usize) -> Result
+@@ -320,7 +331,7 @@ fn tensor(w: &mut Walker<Cursor<&[u8]>>, end: u64, budget: &mut usize) -> Result
          }
          _ => return malformed("only float32 and int64 initializers are supported"),
      };
@@ -2641,7 +2641,7 @@ index a5a22d262..4e96ec27b 100644
          return malformed("a weight name is empty");
      }
      Ok((name, data.map(|data| Weight { dims: shape, data })))
-@@ -395,7 +406,7 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
+@@ -405,7 +416,7 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
                              if weights.len() >= MAX_TENSORS {
                                  return malformed("too many weight tensors");
                              }
@@ -2650,7 +2650,7 @@ index a5a22d262..4e96ec27b 100644
                              if let Some(wt) = wt
                                  && weights.insert(name, wt).is_some()
                              {
-@@ -435,8 +446,15 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
+@@ -445,8 +456,15 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
      if inputs.is_empty() || outputs.is_empty() {
          return malformed("the graph has no inputs or no outputs");
      }
@@ -3812,10 +3812,10 @@ index 000000000..d42cf71cf
 +    assert!((sc.data[0] + 0.2079333).abs() < 0.01, "{:?}", sc.data);
 +}
 diff --git a/crates/gpu/src/ctx.rs b/crates/gpu/src/ctx.rs
-index 2ccc4e594..4c6684d55 100644
+index 9369715a0..cb555311f 100644
 --- a/crates/gpu/src/ctx.rs
 +++ b/crates/gpu/src/ctx.rs
-@@ -67,6 +67,12 @@ const MODULES: &[Module] = &[
+@@ -72,6 +72,12 @@ const MODULES: &[Module] = &[
              "fringe_apply",
          ],
      },
@@ -3829,10 +3829,10 @@ index 2ccc4e594..4c6684d55 100644
          src: include_str!("wgsl/nrcj.wgsl"),
          bindings: &[("a", false, "f32"), ("b", false, "f32"), ("dst", true, "f32")],
 diff --git a/crates/gpu/src/render.rs b/crates/gpu/src/render.rs
-index c4021e03e..37cd2a6fb 100644
+index 8b7acfba1..a707ecc03 100644
 --- a/crates/gpu/src/render.rs
 +++ b/crates/gpu/src/render.rs
-@@ -1144,6 +1144,7 @@ fn linear(
+@@ -1568,6 +1568,7 @@ fn linear(
      } else {
          img
      };
@@ -3840,8 +3840,8 @@ index c4021e03e..37cd2a6fb 100644
      if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
          return img;
      }
-@@ -1836,6 +1837,8 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
-     (Some(alpha), terms)
+@@ -2361,6 +2362,8 @@ fn cpu_overlay_mask(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, ho
+     })
  }
  
 +mod beauty;
@@ -4752,7 +4752,7 @@ index 000000000..05aced11a
 +    dst[3u * i + 2u] = o.z;
 +}
 diff --git a/crates/gpu/tests/it/equivalence.rs b/crates/gpu/tests/it/equivalence.rs
-index de9781fea..6e088caa6 100644
+index 6022f25f4..536e4bbcc 100644
 --- a/crates/gpu/tests/it/equivalence.rs
 +++ b/crates/gpu/tests/it/equivalence.rs
 @@ -14,6 +14,8 @@ use lightcraft_geom::{Orientation, Point, Rect};
@@ -8998,18 +8998,18 @@ index 000000000..e50055943
 +    }
 +}
 diff --git a/crates/pipeline/src/lib.rs b/crates/pipeline/src/lib.rs
-index 0dbf0105f..8764ea4e3 100644
+index 51d296a60..476452524 100644
 --- a/crates/pipeline/src/lib.rs
 +++ b/crates/pipeline/src/lib.rs
-@@ -25,6 +25,7 @@
+@@ -26,6 +26,7 @@
  #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
  
  pub mod auto;
 +pub mod beauty;
  pub mod blemish;
  mod bridge;
- pub mod colorops;
-@@ -662,6 +663,52 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
+ pub mod color_table;
+@@ -757,6 +758,52 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
          detail_scale.to_bits(),
          // the process picks the colour filter (Update to Current Process, undo)
          local::joint_colour_nr(s),
@@ -9062,7 +9062,7 @@ index 0dbf0105f..8764ea4e3 100644
      ));
      let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
      let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
-@@ -959,6 +1006,28 @@ fn prepare_cpu(
+@@ -1067,6 +1114,28 @@ fn prepare_cpu(
              if plan.signed_nr {
                  local::clamp_after_nr(&mut img);
              }
@@ -9092,10 +9092,10 @@ index 0dbf0105f..8764ea4e3 100644
              Arc::new(img)
          }
 diff --git a/crates/pipeline/src/masks.rs b/crates/pipeline/src/masks.rs
-index 5f3a116e5..d6c917688 100644
+index 8efe5a435..481d22232 100644
 --- a/crates/pipeline/src/masks.rs
 +++ b/crates/pipeline/src/masks.rs
-@@ -100,6 +100,11 @@ impl Mattes {
+@@ -101,6 +101,11 @@ impl Mattes {
      }
  
      /// The mattes a shape uses instead of its heuristic (empty: none fits).
@@ -9108,7 +9108,7 @@ index 5f3a116e5..d6c917688 100644
          use MatteKind::*;
          // the whole person: a person matte, else the union of the parts
 diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
-index b7d439626..1d8178b65 100644
+index 97c613e86..46149fb5c 100644
 --- a/crates/ui-egui/Cargo.toml
 +++ b/crates/ui-egui/Cargo.toml
 @@ -10,6 +10,7 @@ description = "LightCraft egui frontend (Lightroom-style UI); swappable — noth
@@ -9117,8 +9117,8 @@ index b7d439626..1d8178b65 100644
  [dependencies]
 +lightcraft-faces = { workspace = true }
  craft = { workspace = true }
- craft-window = { workspace = true }
  lightcraft-geom = { workspace = true }
+ lightcraft-meta = { workspace = true }
 diff --git a/crates/ui-egui/locales/beauty/zh-hans.json b/crates/ui-egui/locales/beauty/zh-hans.json
 new file mode 100644
 index 000000000..d651bba2d
@@ -9371,7 +9371,7 @@ index 000000000..2fa24a56c
 +  "Body follows whitening": "手和身體跟著美白"
 +}
 diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
-index 60bd75138..2d46f0862 100644
+index 8905122ab..e331411f8 100644
 --- a/crates/ui-egui/src/i18n.rs
 +++ b/crates/ui-egui/src/i18n.rs
 @@ -71,7 +71,11 @@ macro_rules! language_table {
@@ -9405,10 +9405,10 @@ index 60bd75138..2d46f0862 100644
  // catalog (`locales/<code>.json`).
  language_table! {
 diff --git a/crates/ui-egui/src/menus/ui_commands.rs b/crates/ui-egui/src/menus/ui_commands.rs
-index 905df6edf..9047fa5cb 100644
+index 82522ce8d..52367eed2 100644
 --- a/crates/ui-egui/src/menus/ui_commands.rs
 +++ b/crates/ui-egui/src/menus/ui_commands.rs
-@@ -202,6 +202,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
+@@ -233,6 +233,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
      ("section.lensBlur", "Lens Blur", Some("Cmd+6"), "Window>Edit Sections"),
      ("section.calibration", "Calibration", None, ""),
      ("section.channelMixer", "Channel Mixer", None, ""),
@@ -9417,10 +9417,10 @@ index 905df6edf..9047fa5cb 100644
      ("view.soloSections", "Solo Mode", None, "Window>Edit Sections"),
      ("tool.brush", "Brush", Some("B"), "Window>Tools"),
 diff --git a/crates/ui-egui/src/panels/detail.rs b/crates/ui-egui/src/panels/detail.rs
-index 71197ae4f..166dc9485 100644
+index 40bda77e3..6ba3df4f1 100644
 --- a/crates/ui-egui/src/panels/detail.rs
 +++ b/crates/ui-egui/src/panels/detail.rs
-@@ -15,6 +15,8 @@ use crate::theme::Tokens;
+@@ -16,6 +16,8 @@ use crate::theme::Tokens;
  use crate::widgets::{register, register_geometry};
  
  mod brush;
@@ -9429,7 +9429,7 @@ index 71197ae4f..166dc9485 100644
  mod crop;
  mod filmstrip;
  mod geometry;
-@@ -77,6 +79,7 @@ pub enum Gesture {
+@@ -82,6 +84,7 @@ pub enum Gesture {
          handle: u8,
          original: lightcraft_develop::FocusArea,
      },
@@ -9437,10 +9437,10 @@ index 71197ae4f..166dc9485 100644
      Brush {
          points: Vec<Point>,
          /// Pen pressure (0..1) at each point; empty when no pen pressure was reported (a mouse) or the
-@@ -405,13 +408,25 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+@@ -431,14 +434,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
      }
      // the line of a wipe over both
-     draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, main_turn), line, wipe_agrees);
+     draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, wipe.main_turn), line);
 -    let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
 +    // Overlay mapping must match the drawn texture rect (letterbox / embedded-JPEG aspect), not only img_rect.
 +    let map_rect = app
@@ -9456,17 +9456,19 @@ index 71197ae4f..166dc9485 100644
 +    let live = anchor_handled.then(|| app.session.catalog.photo(id).map(|p| p.develop.clone())).flatten();
 +    let over = OverPhoto { photo: &photo, d: live.as_deref().unwrap_or(&d), map: &map, mesh_map: &mesh_map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
      photo_overlays(app, ui, &p, &over);
+-    let selecting_area = !navigating && super::scopes::area::select(app, ui, &resp, img_rect, canvas);
++    let selecting_area = !navigating && !anchor_handled && super::scopes::area::select(app, ui, &resp, img_rect, canvas);
      // Cursor selection must also run on gesture frames, when tool input is suppressed.
--    if !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
-+    if !anchor_handled && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
+-    if !selecting_area && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
++    if !selecting_area && !anchor_handled && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
          general_cursor(app, ui, &resp, img_rect, main_area);
      }
--    if !navigating {
-+    if !navigating && !anchor_handled {
+-    if !navigating && !selecting_area {
++    if !navigating && !selecting_area && !anchor_handled {
          let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
          tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
      }
-@@ -436,7 +451,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+@@ -466,7 +481,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
      if !fullscreen {
          photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
      }
@@ -9475,7 +9477,7 @@ index 71197ae4f..166dc9485 100644
  }
  
  /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
-@@ -527,6 +542,60 @@ fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
+@@ -578,6 +593,60 @@ fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
      }
  }
  
@@ -9536,7 +9538,7 @@ index 71197ae4f..166dc9485 100644
  /// The photo's face boxes and the name box on them.
  fn face_boxes(
      app: &mut LightcraftApp,
-@@ -1308,6 +1377,7 @@ struct OverPhoto<'a> {
+@@ -1675,6 +1744,7 @@ struct OverPhoto<'a> {
      photo: &'a lightcraft_catalog::Photo,
      d: &'a DevelopSettings,
      map: &'a CanvasMap,
@@ -9544,7 +9546,7 @@ index 71197ae4f..166dc9485 100644
      canvas: Rect,
      img_rect: Rect,
      fullscreen: bool,
-@@ -1329,6 +1399,9 @@ fn photo_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
+@@ -1696,6 +1766,9 @@ fn photo_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
      if app.ui.face_boxes && !o.crop_transformed {
          face_boxes(app, ui, p, o.map, o.photo, o.d);
      }
@@ -9729,7 +9731,7 @@ index 000000000..3960d3afb
 +}
 diff --git a/crates/ui-egui/src/panels/detail/beauty_brush.rs b/crates/ui-egui/src/panels/detail/beauty_brush.rs
 new file mode 100644
-index 000000000..5a37dff91
+index 000000000..c08217635
 --- /dev/null
 +++ b/crates/ui-egui/src/panels/detail/beauty_brush.rs
 @@ -0,0 +1,92 @@
@@ -9753,7 +9755,7 @@ index 000000000..5a37dff91
 +}
 +
 +pub(crate) fn tool_id() -> egui::Id {
-+    egui::Id::new("beauty-brush-tool")
++    egui::Id::unique("beauty-brush-tool")
 +}
 +
 +pub(crate) fn tool(ctx: &egui::Context) -> Tool {
@@ -9762,7 +9764,7 @@ index 000000000..5a37dff91
 +
 +pub(super) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) -> bool {
 +    let t = tool(ui.ctx());
-+    let live_id = egui::Id::new("beauty-brush-live");
++    let live_id = egui::Id::unique("beauty-brush-live");
 +    if t.mode == 0 || app.ui.right != RightPanel::Edit || app.ui.fullscreen {
 +        ui.ctx().data_mut(|m| m.remove::<BeautyStroke>(live_id));
 +        return false;
@@ -9826,10 +9828,10 @@ index 000000000..5a37dff91
 +    resp.contains_pointer() || resp.dragged()
 +}
 diff --git a/crates/ui-egui/src/panels/detail/retouch.rs b/crates/ui-egui/src/panels/detail/retouch.rs
-index 2e74a7d3a..64a69b361 100644
+index 75eec1a78..df1a8ad77 100644
 --- a/crates/ui-egui/src/panels/detail/retouch.rs
 +++ b/crates/ui-egui/src/panels/detail/retouch.rs
-@@ -49,6 +49,10 @@ pub(crate) fn spot_brush(tool: &str) -> Option<&'static str> {
+@@ -51,6 +51,10 @@ pub(crate) fn spot_brush(tool: &str) -> Option<&'static str> {
  /// The Tool Overlay mode (Shift+H) says which spots show; a hidden spot can't be grabbed, so a
  /// click there adds a new one.
  pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
@@ -9837,14 +9839,14 @@ index 2e74a7d3a..64a69b361 100644
 +    if super::super::right::reflection::paint(app, ui, resp, map.rect) {
 +        return;
 +    }
-     let long = (map.rect.width().max(map.rect.height())) as f64;
+     // spot sizes are in units of the uncropped photo's long edge, as the render reads them
+     let long = map.per_long() as f64;
      let active = app.session.active_spot.filter(|i| *i < d.spots.len());
-     let (mode, live) = (app.ui.tool_overlay, pins_live(app, resp, map));
 diff --git a/crates/ui-egui/src/panels/edit.rs b/crates/ui-egui/src/panels/edit.rs
-index 14356e4b4..d224d5721 100644
+index bd3f4a152..4664977b1 100644
 --- a/crates/ui-egui/src/panels/edit.rs
 +++ b/crates/ui-egui/src/panels/edit.rs
-@@ -21,6 +21,7 @@ use crate::widgets::{BAND_COLORS, SliderOut, divider, flyout_row, hex, register,
+@@ -26,6 +26,7 @@ use craft::theme::TypeRole;
  
  mod color_controls;
  pub(crate) use color_controls::frame_begin as color_frame_begin;
@@ -9852,9 +9854,9 @@ index 14356e4b4..d224d5721 100644
  mod curve;
  mod grading;
  mod hdr_flow;
-@@ -416,6 +417,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+@@ -554,6 +555,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
          }
-         ui.add_space(8.0);
+         ui.add_space(gap.section);
      });
 +    // the beauty branch
 +    beauty::section_ui(app, ui, &d, id);
@@ -10346,11 +10348,11 @@ index 000000000..0608d1a5a
 +    }
 +}
 diff --git a/crates/ui-egui/src/panels/right.rs b/crates/ui-egui/src/panels/right.rs
-index 851a26d4a..e62b47ea9 100644
+index f0b5e68b1..98c49ca0d 100644
 --- a/crates/ui-egui/src/panels/right.rs
 +++ b/crates/ui-egui/src/panels/right.rs
-@@ -12,6 +12,8 @@ use crate::theme::Tokens;
- use crate::widgets::{divider, register, slider, text_button};
+@@ -13,6 +13,8 @@ use crate::theme::Tokens;
+ use crate::widgets::{divider, register, slider, text_button, text_button_quiet};
  
  mod crop;
 +#[cfg(target_os = "windows")]
@@ -10359,10 +10361,10 @@ index 851a26d4a..e62b47ea9 100644
  mod info;
  mod keywords;
 diff --git a/crates/ui-egui/src/panels/right/crop.rs b/crates/ui-egui/src/panels/right/crop.rs
-index f946dadbe..575a46d11 100644
+index cbd56b7e9..52302fb23 100644
 --- a/crates/ui-egui/src/panels/right/crop.rs
 +++ b/crates/ui-egui/src/panels/right/crop.rs
-@@ -514,6 +514,8 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+@@ -1020,6 +1020,8 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
      // The common text_button and crop_checkbox already use SDK components. Keep
      // those adapters, including text_button's native route, rather than duplicate them.
      header(ui, "Remove");
@@ -10569,26 +10571,27 @@ index 000000000..75dee0565
 +    true
 +}
 diff --git a/crates/ui-egui/src/space_hand.rs b/crates/ui-egui/src/space_hand.rs
-index 08934616c..03641fdaf 100644
+index 8d4607e81..620b3301f 100644
 --- a/crates/ui-egui/src/space_hand.rs
 +++ b/crates/ui-egui/src/space_hand.rs
-@@ -30,8 +30,9 @@ pub struct SpaceHand {
+@@ -30,9 +30,10 @@ pub struct SpaceHand {
  pub(crate) fn tool_owns_pointer(app: &LightcraftApp) -> bool {
      // the full-screen preview shows no tool overlays, but a picker still takes its click there
      let panel = !app.ui.fullscreen && matches!(app.ui.right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
 +    let anchors = !app.ui.fullscreen && app.ui.right == RightPanel::Edit && app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| p.develop.beauty.mesh_anchors && p.develop.beauty.mesh_manual);
-     let picker = matches!(app.ui.tool.as_str(), "wbPicker" | "mixerPicker" | "colorRange" | "pointColor") || app.ui.tool.starts_with("tat:");
+     let picker = matches!(app.ui.tool.as_str(), "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray")
+         || app.ui.tool.starts_with("tat:");
 -    app.ui.view == ViewMode::Detail && app.ui.slideshow.is_none() && app.session.active().is_some() && (panel || picker)
 +    app.ui.view == ViewMode::Detail && app.ui.slideshow.is_none() && app.session.active().is_some() && (panel || picker || anchors)
  }
  
  /// Space went down (a fresh press, not a repeat). Over a tool the hand takes over until the key
 diff --git a/crates/ui-egui/src/state.rs b/crates/ui-egui/src/state.rs
-index c6c4fceed..569796995 100644
+index a2ea3b937..fdc37f9e9 100644
 --- a/crates/ui-egui/src/state.rs
 +++ b/crates/ui-egui/src/state.rs
-@@ -264,6 +264,30 @@ impl PixelFormat {
-     }
+@@ -373,6 +373,30 @@ pub enum PickedAspect {
+     Builtin(String),
  }
  
 +/// Faces and 468-point meshes from `beauty.faceMesh`, in fractions of the upright, uncropped photo.
@@ -10618,7 +10621,7 @@ index c6c4fceed..569796995 100644
  #[derive(Clone, Debug, Serialize, Deserialize)]
  #[serde(default, rename_all = "camelCase")]
  pub struct UiState {
-@@ -439,6 +463,11 @@ pub struct UiState {
+@@ -589,6 +613,11 @@ pub struct UiState {
      pub show_counts: bool,
      /// Face / pet boxes (read from XMP) over the photo in the loupe.
      pub face_boxes: bool,
@@ -10630,7 +10633,7 @@ index c6c4fceed..569796995 100644
      /// The left sidebar's sections: their order, which are hidden and which are folded shut.
      pub sidebar: crate::sidebar::SidebarLayout,
      /// What settings files said before [`UiState::sidebar`]: the ids of the folded sections. Read
-@@ -911,6 +940,8 @@ impl Default for UiState {
+@@ -1173,6 +1202,8 @@ impl Default for UiState {
              grid_info: "filename".into(),
              show_counts: true,
              face_boxes: true,
@@ -10638,15 +10641,15 @@ index c6c4fceed..569796995 100644
 +            show_face_mesh: true,
              sidebar: Default::default(),
              collapsed_sidebar: Vec::new(),
-             name_edit: None,
+             sidebar_order_version: crate::sidebar::ORDER_VERSION,
 diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
-index 271a9b87b..0477e9ffc 100644
+index a3816fab8..671040a90 100644
 --- a/crates/ui-egui/src/tests.rs
 +++ b/crates/ui-egui/src/tests.rs
-@@ -150,3 +150,5 @@ pub(super) mod render_fixtures;
- 
- mod port_screenshots;
+@@ -181,3 +181,5 @@ mod read_metadata;
  mod real_journey;
+ mod save_metadata;
+ mod update_links;
 +
 +mod beauty_anchors;
 diff --git a/crates/ui-egui/src/tests/beauty_anchors.rs b/crates/ui-egui/src/tests/beauty_anchors.rs

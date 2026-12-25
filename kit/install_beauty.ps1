@@ -24,6 +24,18 @@ if (-not $admin) {
         if ($Target) { $cfg += @("-TargetDir", $Target) }
         & powershell @cfg
     }
+    # AI 臉部分割模型（包在美顏版裡時）：放到這個使用者的人臉模型資料夾
+    $fpSrc = Join-Path $here "faceparse-r18\model.onnx"
+    if (-not $Restore -and $p.ExitCode -eq 0 -and (Test-Path $fpSrc)) {
+        $fpDir = Join-Path $env:APPDATA "LightCraft\models\faceparse-r18"
+        $fpDst = Join-Path $fpDir "model.onnx"
+        if (-not (Test-Path $fpDst) -or (Get-FileHash $fpDst -Algorithm SHA256).Hash -ne (Get-FileHash $fpSrc -Algorithm SHA256).Hash) {
+            New-Item -ItemType Directory -Force -Path $fpDir | Out-Null
+            Copy-Item $fpSrc $fpDst -Force
+            Copy-Item (Join-Path $here "faceparse-r18\LICENSE.txt") $fpDir -Force -ErrorAction SilentlyContinue
+            Write-Host "已安裝 AI 臉部分割模型。"
+        }
+    }
     # 美顏比較圖：「圖片\LightCraft美顏比較」裡有照片時，用新版自動各輸出一次（只在這台電腦處理）
     $samples = Join-Path ([Environment]::GetFolderPath("MyPictures")) "LightCraft美顏比較"
     $compare = Join-Path $here "beauty_compare.ps1"

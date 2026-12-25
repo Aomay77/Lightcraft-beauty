@@ -178,6 +178,26 @@ jobs:
             "Built:           $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC"
           ) | Set-Content "$stage\BUILD-INFO.txt" -Encoding utf8
           & "$stage\lightcraft-cli.exe" --version
+          # smoke test: the beauty commands are in this build (styles list answers)
+          $styles = & "$stage\lightcraft-cli.exe" run beauty.styles 2>$null | Where-Object { $_ -like "{*" } | ConvertFrom-Json
+          if (-not $styles.ok -or @($styles.result.builtin).Count -lt 4) { throw "beauty.styles is missing from this build" }
+          # AI face parsing (yakhyo/face-parsing ResNet-18, MIT): rewritten for LightCraft's runtime, shipped when the
+          # result is exactly the expected file (the app checks the same SHA-256)
+          try {
+            python -m pip install --quiet onnx==1.24.0 onnxsim==0.9.0 numpy
+            Invoke-WebRequest "https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18.onnx" -OutFile resnet18.onnx
+            python beauty/scripts/convert_faceparse.py resnet18.onnx faceparse-r18.onnx
+            $fp = (Get-FileHash faceparse-r18.onnx -Algorithm SHA256).Hash.ToLower()
+            if ($fp -eq "90fa236337c282565eca208c8655720227d806f52513dfa483d4c5afde24dc0e") {
+              New-Item -ItemType Directory -Force "$stage\faceparse-r18" | Out-Null
+              Copy-Item faceparse-r18.onnx "$stage\faceparse-r18\model.onnx"
+              Invoke-WebRequest "https://raw.githubusercontent.com/yakhyo/face-parsing/main/LICENSE" -OutFile "$stage\faceparse-r18\LICENSE.txt"
+            } else {
+              Write-Warning "face parsing model hash $fp differs: not shipped"
+            }
+          } catch {
+            Write-Warning "face parsing model not shipped: $_"
+          }
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\$name.zip"
       - name: Publish the release
         env:

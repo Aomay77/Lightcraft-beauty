@@ -12,10 +12,10 @@ index 79c0a4ab1..54fb5cb5b 100644
      let id = r["imported"][0].as_u64().ok_or_else(|| format!("{input}: not a readable photo"))?;
 diff --git a/crates/develop/src/beauty.rs b/crates/develop/src/beauty.rs
 new file mode 100644
-index 000000000..7ba1402d6
+index 000000000..90b14a26f
 --- /dev/null
 +++ b/crates/develop/src/beauty.rs
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,484 @@
 +//! Beauty: portrait skin smoothing, whitening, face slimming and eye enlarging (the `beauty`
 +//! branch). All 0 (off) to 100.
 +
@@ -151,6 +151,9 @@ index 000000000..7ba1402d6
 +    pub contour: f64,
 +    /// 眼神光 (catchlight), 0..100: a small light in each iris.
 +    pub catchlight: f64,
++    /// 手和身體跟著美白 (body tone), 0..100: hands, arms and shoulders of the face's skin colour get the same whitening
++    /// (colour and brightness only, no smoothing), so they match the whitened face.
++    pub body_tone: f64,
 +    /// 自動依膚況調整: scale the skin sliders by what each photo needs (blemishes, shadows, shine).
 +    #[serde(skip_serializing_if = "std::ops::Not::not")]
 +    pub auto: bool,
@@ -182,6 +185,13 @@ index 000000000..7ba1402d6
 +    /// Photo-specific pin editing mode and targets in normalized oriented photo coordinates.
 +    pub mesh_anchors: bool,
 +    pub mesh_pins: Vec<MeshPin>,
++    /// 合照每張臉: per-face strength, matched to a face by its box centre. Photo-specific: never copied.
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    pub per_face: Vec<FaceAdjust>,
++    /// 美顏筆刷: strokes that take the beauty work off (erase) or put skin work where the mask missed it (add).
++    /// Photo-specific: never copied.
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    pub brush: Vec<BeautyStroke>,
 +    /// Assumed field of view (degrees, 10..120; [MESH_FOV] = the automatic projection).
 +    pub mesh_fov: f64,
 +    /// Rotation about the face centre, degrees: X = pitch (俯仰), Y = yaw (左右), Z = roll (滾轉).
@@ -211,6 +221,61 @@ index 000000000..7ba1402d6
 +}
 +/// The default eyeshadow hue (OkLab degrees): an earthy brown.
 +pub const EYESHADOW_HUE: f64 = 55.0;
++
++/// One stroke of the beauty brush: points in fractions of the uncropped, oriented photo (like [FaceMarks]), radius a
++/// fraction of the picture's long side; `add` paints skin work on, otherwise the stroke erases every beauty effect.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(default)]
++pub struct BeautyStroke {
++    pub radius: f32,
++    pub add: bool,
++    pub points: Vec<[f32; 2]>,
++}
++
++impl Default for BeautyStroke {
++    fn default() -> Self {
++        BeautyStroke { radius: 0.02, add: false, points: Vec::new() }
++    }
++}
++
++/// One face's own strength in a group photo: `x`, `y` its box centre (fractions of the uncropped, oriented photo);
++/// `skin` scales the skin and detail work, `shape` the face-shape and eye warps (0 to 100 %).
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(default)]
++pub struct FaceAdjust {
++    pub x: f64,
++    pub y: f64,
++    pub skin: f64,
++    pub shape: f64,
++}
++
++impl Default for FaceAdjust {
++    fn default() -> Self {
++        FaceAdjust { x: 0.5, y: 0.5, skin: 100.0, shape: 100.0 }
++    }
++}
++
++impl Beauty {
++    /// The (skin, shape) factors (0 to 1) of the face whose box is `marks`.
++    pub fn face_factors(&self, marks: &FaceMarks) -> (f32, f32) {
++        let (cx, cy) = ((marks[0] + marks[2]) * 0.5, (marks[1] + marks[3]) * 0.5);
++        let r = ((marks[2] - marks[0]).abs().max((marks[3] - marks[1]).abs()) * 0.6).max(1e-4);
++        let near = self
++            .per_face
++            .iter()
++            .filter(|a| a.x.is_finite() && a.y.is_finite())
++            .map(|a| (((a.x - cx).powi(2) + (a.y - cy).powi(2)).sqrt(), a))
++            .filter(|(d, _)| *d < r)
++            .min_by(|a, b| a.0.total_cmp(&b.0));
++        match near {
++            Some((_, a)) => {
++                let k = |v: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) as f32 } else { 1.0 };
++                (k(a.skin), k(a.shape))
++            }
++            None => (1.0, 1.0),
++        }
++    }
++}
 +
 +/// The skin probability of one face from the AI face parser, on a square grid over a crop: grid `(u, v)` (0 to 1)
 +/// lies at `origin + u·ux + v·uy` in fractions of the uncropped, oriented photo (like [FaceMarks]).
@@ -278,12 +343,15 @@ index 000000000..7ba1402d6
 +            redness: 0.0,
 +            contour: 0.0,
 +            catchlight: 0.0,
++            body_tone: 0.0,
 +            auto: false,
 +            mask: None,
 +            protect: false,
 +            faces: None,
 +            mesh: None,
 +            parse: None,
++            per_face: Vec::new(),
++            brush: Vec::new(),
 +            mesh_manual: false,
 +            mesh_anchors: false,
 +            mesh_pins: Vec::new(),
@@ -299,7 +367,9 @@ index 000000000..7ba1402d6
 +
 +impl Beauty {
 +    pub fn is_default(&self) -> bool {
-+        self.smooth == 0.0
++        self.per_face.is_empty()
++            && self.brush.is_empty()
++            && self.smooth == 0.0
 +            && self.whiten == 0.0
 +            && self.slim == 0.0
 +            && self.eyes == 0.0
@@ -342,6 +412,7 @@ index 000000000..7ba1402d6
 +            && self.redness == 0.0
 +            && self.contour == 0.0
 +            && self.catchlight == 0.0
++            && self.body_tone == 0.0
 +            && !self.auto
 +            && self.mask.is_none()
 +            && !self.protect
@@ -378,6 +449,8 @@ index 000000000..7ba1402d6
 +            for k in MESH_POSE_KEYS {
 +                m.remove(k);
 +            }
++            m.remove("per_face");
++            m.remove("brush");
 +        }
 +        v
 +    }
@@ -731,7 +804,7 @@ index 000000000..7469e72a0
 +    }
 +}
 diff --git a/crates/develop/src/controls.rs b/crates/develop/src/controls.rs
-index 7ed12a4d3..d0f4e4114 100644
+index 7ed12a4d3..f51302e8b 100644
 --- a/crates/develop/src/controls.rs
 +++ b/crates/develop/src/controls.rs
 @@ -31,6 +31,7 @@ pub enum Section {
@@ -750,7 +823,7 @@ index 7ed12a4d3..d0f4e4114 100644
          }
      }
  }
-@@ -253,6 +255,52 @@ controls! {
+@@ -253,6 +255,53 @@ controls! {
      "effects.texture" => effects.texture, "Texture", Effects, -100, 100, 0, 1, 0, Centered;
      "effects.clarity" => effects.clarity, "Clarity", Effects, -100, 100, 0, 1, 0, Centered;
      "effects.dehaze" => effects.dehaze, "Dehaze", Effects, -100, 100, 0, 1, 0, Centered;
@@ -793,6 +866,7 @@ index 7ed12a4d3..d0f4e4114 100644
 +    "beauty.redness" => beauty.redness, "Redness", Beauty, 0, 100, 0, 1, 0, Plain;
 +    "beauty.contour" => beauty.contour, "Contour", Beauty, 0, 100, 0, 1, 0, Plain;
 +    "beauty.catchlight" => beauty.catchlight, "Catchlight", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.body_tone" => beauty.body_tone, "Body follows whitening", Beauty, 0, 100, 0, 1, 0, Plain;
 +    "beauty.mesh_fov" => beauty.mesh_fov, "Mesh FOV", Beauty, 10, 120, 40, 1, 0, Plain;
 +    "beauty.mesh_rot_x" => beauty.mesh_rot_x, "Mesh rotate X (pitch)", Beauty, -60, 60, 0, 0.5, 1, Centered;
 +    "beauty.mesh_rot_y" => beauty.mesh_rot_y, "Mesh rotate Y (yaw)", Beauty, -60, 60, 0, 0.5, 1, Centered;
@@ -804,7 +878,7 @@ index 7ed12a4d3..d0f4e4114 100644
      "vignette.midpoint" => vignette.midpoint, "Midpoint", Vignette, 0, 100, 50, 1, 0, Plain;
      "vignette.roundness" => vignette.roundness, "Roundness", Vignette, -100, 100, 0, 1, 0, Centered;
 diff --git a/crates/develop/src/lib.rs b/crates/develop/src/lib.rs
-index 32c2056db..6cf2b5912 100644
+index 32c2056db..20585f19f 100644
 --- a/crates/develop/src/lib.rs
 +++ b/crates/develop/src/lib.rs
 @@ -6,13 +6,15 @@
@@ -817,7 +891,7 @@ index 32c2056db..6cf2b5912 100644
  pub mod segmask;
  pub mod settings;
  
-+pub use beauty::{MeshPin, DEFAULT_MESH_PINS, MAX_MESH_PINS, Beauty, EyeshadowStyle, FaceMarks, FaceMesh, FaceParse, LashStyle, LinerColor, MESH_FOV, MESH_IRIS_POINTS, MESH_POINTS, MESH_POSE_KEYS, is_mesh};
++pub use beauty::{MeshPin, DEFAULT_MESH_PINS, MAX_MESH_PINS, Beauty, BeautyStroke, EyeshadowStyle, FaceAdjust, FaceMarks, FaceMesh, FaceParse, LashStyle, LinerColor, MESH_FOV, MESH_IRIS_POINTS, MESH_POINTS, MESH_POSE_KEYS, is_mesh};
  pub use controls::{CONTROLS, ControlSpec, Section, Track};
 -pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
 +pub use presets::{Preset, SettingsGroup, apply_beauty, extract_beauty, apply_partial, extract_groups, preset_settings};
@@ -833,7 +907,7 @@ index 32c2056db..6cf2b5912 100644
              return std::borrow::Cow::Borrowed(self);
          }
          let mut d = self.clone();
-@@ -214,6 +216,50 @@ impl DevelopSettings {
+@@ -214,6 +216,51 @@ impl DevelopSettings {
          if off("detail") {
              d.reset_section(Section::Detail);
          }
@@ -879,6 +953,7 @@ index 32c2056db..6cf2b5912 100644
 +            d.beauty.redness = 0.0;
 +            d.beauty.contour = 0.0;
 +            d.beauty.catchlight = 0.0;
++            d.beauty.body_tone = 0.0;
 +            d.beauty.auto = false;
 +        }
          std::borrow::Cow::Owned(d)
@@ -1032,7 +1107,7 @@ index 8e389db92..9b137fc14 100644
          v.extend(activity::specs());
 diff --git a/crates/engine/src/cmd/beauty_faces.rs b/crates/engine/src/cmd/beauty_faces.rs
 new file mode 100644
-index 000000000..0402f8294
+index 000000000..31b5ee3a7
 --- /dev/null
 +++ b/crates/engine/src/cmd/beauty_faces.rs
 @@ -0,0 +1,625 @@
@@ -1546,7 +1621,7 @@ index 000000000..0402f8294
 +fn look_of(d: &DevelopSettings) -> serde_json::Value {
 +    let mut v = d.beauty.clipboard_json();
 +    if let serde_json::Value::Object(m) = &mut v {
-+        m.retain(|k, _| !k.starts_with("mesh_") && k != "mask" && k != "protect" && k != "faces" && k != "mesh");
++        m.retain(|k, _| !k.starts_with("mesh_") && k != "mask" && k != "protect" && k != "faces" && k != "mesh" && k != "per_face" && k != "brush");
 +    }
 +    v
 +}
@@ -7289,10 +7364,10 @@ index 000000000..5dda05685
 +}
 diff --git a/crates/pipeline/src/beauty/v2.rs b/crates/pipeline/src/beauty/v2.rs
 new file mode 100644
-index 000000000..d7a10449e
+index 000000000..e50055943
 --- /dev/null
 +++ b/crates/pipeline/src/beauty/v2.rs
-@@ -0,0 +1,1376 @@
+@@ -0,0 +1,1629 @@
 +//! Beauty v2 (the `beauty` branch): when the dense face mesh is available, smoothing, whitening
 +//! and face slimming work from the face's own shape instead of a colour guess.
 +//!
@@ -7336,6 +7411,11 @@ index 000000000..d7a10449e
 +    pub width: f32,
 +    /// The AI face parser's skin probability for this face, when it ran.
 +    pub skin: Option<SkinMap>,
++    /// 合照每張臉: this face's own skin and shape strength (0 to 1).
++    pub skin_k: f32,
++    pub shape_k: f32,
++    /// 美顏筆刷 strokes in output pixels (the same list on every face): (points, radius, add).
++    pub brush: std::sync::Arc<Vec<(Vec<[f32; 2]>, f32, bool)>>,
 +}
 +
 +/// A [lightcraft_develop::FaceParse] placed in output pixels.
@@ -7365,6 +7445,14 @@ index 000000000..d7a10449e
 +        Some(SkinMap { m: [[by / det, -bx / det], [-ay / det, ax / det]], o, side: fp.side, data: fp.skin.clone() })
 +    }
 +
++    /// The skin probability at an output pixel inside the parsed crop only.
++    fn at_inside(&self, x: f32, y: f32) -> Option<f32> {
++        let (dx, dy) = (x - self.o[0], y - self.o[1]);
++        let u = self.m[0][0] * dx + self.m[0][1] * dy;
++        let v = self.m[1][0] * dx + self.m[1][1] * dy;
++        ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| self.at(x, y)).flatten()
++    }
++
 +    /// The skin probability at an output pixel, or `None` far outside the parsed crop.
 +    fn at(&self, x: f32, y: f32) -> Option<f32> {
 +        let (dx, dy) = (x - self.o[0], y - self.o[1]);
@@ -7392,6 +7480,11 @@ index 000000000..d7a10449e
 +            pts: self.pts.iter().map(|q| [q[0] - off[0], q[1] - off[1]]).collect(),
 +            width: self.width,
 +            skin: self.skin.as_ref().map(|m| SkinMap { o: [m.o[0] - off[0], m.o[1] - off[1]], ..m.clone() }),
++            skin_k: self.skin_k,
++            shape_k: self.shape_k,
++            brush: std::sync::Arc::new(
++                self.brush.iter().map(|(pts, r, add)| (pts.iter().map(|q| [q[0] - off[0], q[1] - off[1]]).collect(), *r, *add)).collect(),
++            ),
 +        }
 +    }
 +    fn oval(&self) -> Vec<[f32; 2]> {
@@ -7418,13 +7511,27 @@ index 000000000..d7a10449e
 +        let o = to_out.apply(Point::new(x, y));
 +        [o.x as f32, o.y as f32]
 +    };
++    let long = w.max(h) as f32;
++    let brush: std::sync::Arc<Vec<(Vec<[f32; 2]>, f32, bool)>> = std::sync::Arc::new(
++        s.beauty
++            .brush
++            .iter()
++            .filter(|b| b.radius.is_finite() && b.radius > 0.0 && !b.points.is_empty())
++            .take(256)
++            .map(|b| {
++                let pts = b.points.iter().take(4096).filter(|q| q.iter().all(|v| v.is_finite())).map(|q| p(f64::from(q[0]), f64::from(q[1]))).collect();
++                (pts, (b.radius.min(0.5) * long).max(0.5), b.add)
++            })
++            .collect(),
++    );
 +    let mut out: Vec<MeshFace> = (0..faces.len())
 +        .filter_map(|i| {
 +            let pts = mesh_of(s, i, &p)?;
 +            let (lo, hi) = FACE_OVAL.iter().map(|&k| at(&pts, k)[0]).fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
 +            let width = hi - lo;
 +            let skin = s.beauty.parse.as_deref().and_then(|v| v.get(i)).and_then(Option::as_ref).and_then(|fp| SkinMap::of(fp, &p));
-+            (width.is_finite() && width > 8.0 && pts.iter().flatten().all(|v| v.is_finite())).then_some(MeshFace { pts, width, skin })
++            let (skin_k, shape_k) = s.beauty.face_factors(&faces[i]);
++            (width.is_finite() && width > 8.0 && pts.iter().flatten().all(|v| v.is_finite())).then_some(MeshFace { pts, width, skin, skin_k, shape_k, brush: brush.clone() })
 +        })
 +        .collect();
 +    out.sort_by(|a, b| b.width.total_cmp(&a.width));
@@ -8022,6 +8129,25 @@ index 000000000..d7a10449e
 +/// when no face has a mesh: the caller then runs the original stage.
 +pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], excludes: &[ExcludeFace], limit: Option<&Plane>) -> bool {
 +    let t = std::time::Instant::now();
++    // 合照每張臉: a face of its own strength scales everything around it
++    let faces_lim = face_factor_plane(faces, img.width, img.height, limit, |f| f.skin_k);
++    let limit = faces_lim.as_ref().or(limit);
++    // 美顏筆刷: erased strokes take everything off; added strokes count as skin
++    let strokes = faces.first().map(|f| f.brush.clone()).unwrap_or_default();
++    let erased = brush_plane(&strokes, img.width, img.height, false).map(|e| {
++        Plane::from_fn(img.width, img.height, |x, y| {
++            let i = y * img.width + x;
++            limit.map_or(1.0, |l| l.data.get(i).copied().unwrap_or(0.0)) * (1.0 - e.data[i])
++        })
++    });
++    let limit = erased.as_ref().or(limit);
++    let added = brush_plane(&strokes, img.width, img.height, true);
++    let body_model = (s.beauty.body_tone > 0.0 && s.beauty.whiten > 0.0)
++        .then(|| {
++            let gain = (s.light.exposure as f32).exp2();
++            face_skin_model(img, if gain.is_finite() { gain } else { 1.0 }, faces, excludes)
++        })
++        .flatten();
 +    let r = match face_region(faces, img.width, img.height) {
 +        // only the faces' region (plus every blur's reach): a portrait's face is a few percent of the frame
 +        Some((x0, y0, x1, y1)) => {
@@ -8031,18 +8157,185 @@ index 000000000..d7a10449e
 +            let off = [x0 as f32, y0 as f32];
 +            let fs: Vec<MeshFace> = faces.iter().map(|f| f.shifted(off)).collect();
 +            let ex: Vec<ExcludeFace> = excludes.iter().map(|e| shift_exclude(e, off)).collect();
-+            let r = apply_full(&mut sub, s, &fs, &ex, lim.as_ref());
++            let add = added.as_ref().map(|a| Plane::from_fn(sw, sh, |x, y| a.data[(y0 + y) * w + x0 + x]));
++            let r = apply_full(&mut sub, s, &fs, &ex, lim.as_ref(), add.as_ref());
 +            for y in 0..sh {
 +                img.data[(y0 + y) * w + x0..(y0 + y) * w + x1].copy_from_slice(&sub.data[y * sw..(y + 1) * sw]);
 +            }
 +            r
 +        }
-+        None => apply_full(img, s, faces, excludes, limit),
++        None => apply_full(img, s, faces, excludes, limit, added.as_ref()),
 +    };
++    if let Some(model) = body_model {
++        body_whiten(img, s, faces, excludes, limit, &model);
++    }
 +    if std::env::var_os("LIGHTCRAFT_BEAUTY_PROFILE").is_some() {
 +        eprintln!("[beauty] tone {}x{}: {:.1} ms", img.width, img.height, t.elapsed().as_secs_f64() * 1000.0);
 +    }
 +    r
++}
++
++/// The face's skin colour for the body pass, measured before any change: the median chromaticity (a/L, b/L) and its
++/// spread. Chromaticity, not lightness: a hand is lit differently from the face, while a beige coat of the same
++/// lightness has much less colour.
++fn face_skin_model(img: &Rgb32f, gain: f32, faces: &[MeshFace], excludes: &[ExcludeFace]) -> Option<[f32; 4]> {
++    let w = img.width;
++    let (mut ca, mut cb) = (Vec::new(), Vec::new());
++    for f in faces {
++        let oval = f.oval();
++        let (bx0, by0, bx1, by1) = oval.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, q| (a.0.min(q[0]), a.1.min(q[1]), a.2.max(q[0]), a.3.max(q[1])));
++        let cl = |v: f32, hi: usize| (v.max(0.0) as usize).min(hi);
++        for y in (cl(by0, img.height)..cl(by1, img.height)).step_by(2) {
++            for x in (cl(bx0, w)..cl(bx1, w)).step_by(2) {
++                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++                if poly_sd([px, py], &oval) > -f.width * 0.05 || exclude_weight(px, py, excludes) > 0.1 {
++                    continue;
++                }
++                if f.skin.as_ref().and_then(|m| m.at(px, py)).is_some_and(|p| p < 0.6) {
++                    continue;
++                }
++                let l = skin_lab(img.data[y * w + x], gain);
++                if l[0] > 0.2 && l.iter().all(|v| v.is_finite()) {
++                    ca.push(l[1] / l[0]);
++                    cb.push(l[2] / l[0]);
++                }
++            }
++        }
++    }
++    if ca.len() < 50 {
++        return None;
++    }
++    let med = |v: &mut Vec<f32>| {
++        v.sort_by(f32::total_cmp);
++        v[v.len() / 2]
++    };
++    let (ma, mb) = (med(&mut ca), med(&mut cb));
++    let mut da: Vec<f32> = ca.iter().map(|v| (v - ma).abs()).collect();
++    let mut db: Vec<f32> = cb.iter().map(|v| (v - mb).abs()).collect();
++    let (sa, sb) = ((med(&mut da) * 1.4826).max(0.006), (med(&mut db) * 1.4826).max(0.006));
++    Some([ma, mb, sa, sb])
++}
++
++/// 手和身體跟著美白: the face's whitening on skin of the face's colour away from the faces (hands, arms, shoulders).
++fn body_whiten(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], excludes: &[ExcludeFace], limit: Option<&Plane>, model: &[f32; 4]) {
++    let whiten = (s.beauty.whiten as f32 / 100.0).clamp(0.0, 1.0) * (s.beauty.body_tone as f32 / 100.0).clamp(0.0, 1.0);
++    if whiten <= 0.0 {
++        return;
++    }
++    let gain = (s.light.exposure as f32).exp2();
++    let gain = if gain.is_finite() { gain } else { 1.0 };
++    let w = img.width;
++    let zones: Vec<([f32; 2], f32, f32)> = faces.iter().map(|f| {
++        let c = f.centre();
++        ([c[0], c[1] + f.height() * 0.3], f.width * 1.05, f.height() * 1.45)
++    }).collect();
++    let [ma, mb, sa, sb] = *model;
++    // inside a face, the body pass only below the eyes (a hand on the cheek or chin): above, the brows and lids
++    let ovals: Vec<(Vec<[f32; 2]>, f32)> = faces.iter().map(|f| (f.oval(), f.centre()[1] - f.height() * 0.08)).collect();
++    for_rows(&mut img.data, w, |y, row| {
++        for (x, c) in row.iter_mut().enumerate() {
++            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++            // the faces and necks were whitened already: where the AI parser looked, everything it did not call skin
++            // (a hand on the cheek) is the body's; elsewhere, away from the faces
++            let parsed = faces.iter().filter_map(|f| f.skin.as_ref().and_then(|m| m.at_inside(px, py))).fold(None, |a: Option<f32>, p| Some(a.map_or(p, |a| a.max(p))));
++            let away = match parsed {
++                // never the eyes, brows or lips
++                Some(p) if ovals.iter().any(|(o, eye)| py < *eye && poly_sd([px, py], o) < 0.0) => 0.0 * p,
++                Some(p) => (1.0 - smoothstep(0.25, 0.75, p)) * (1.0 - exclude_weight(px, py, excludes)).clamp(0.0, 1.0),
++                None => {
++                    let d = zones.iter().map(|(z, rx, ry)| (((px - z[0]) / rx).powi(2) + ((py - z[1]) / ry).powi(2)).sqrt()).fold(f32::MAX, f32::min);
++                    smoothstep(0.9, 1.25, d)
++                }
++            };
++            if away <= 0.0 {
++                continue;
++            }
++            let lab = skin_lab(*c, gain);
++            if lab[0] < 0.15 {
++                continue;
++            }
++            let dist = ((lab[1] / lab[0] - ma) / sa).hypot((lab[2] / lab[0] - mb) / sb);
++            let colour = if dist.is_finite() { 1.0 - smoothstep(1.5, 2.5, dist) } else { 0.0 };
++            let lim = limit.map_or(1.0, |l| l.data.get(y * w + x).copied().unwrap_or(0.0));
++            let m = colour * away * lim;
++            if m <= 0.0 {
++                continue;
++            }
++            let y0 = luminance_2020(*c).max(1e-6);
++            let q = c.map(|v| v / y0);
++            let dark = ((0.85 - lab[0]) / 0.5).clamp(0.0, 1.0);
++            let lift = whiten * 0.32 * (0.6 + 0.4 * dark);
++            let y1 = y0 * (lift * m).exp2();
++            let desat = 0.05 * whiten * m;
++            let mut o = q.map(|v| y1 * (v + (1.0 - v) * desat));
++            o[0] *= 1.0 - 0.02 * whiten * m;
++            o[2] *= 1.0 + 0.08 * whiten * m;
++            if o.iter().all(|v| v.is_finite()) {
++                *c = o.map(|v| v.max(0.0));
++            }
++        }
++    });
++}
++
++/// The coverage (0 to 1, soft edged) of the brush strokes that `add` (or erase), or `None` without any.
++fn brush_plane(strokes: &[(Vec<[f32; 2]>, f32, bool)], w: usize, h: usize, add: bool) -> Option<Plane> {
++    let mine: Vec<&(Vec<[f32; 2]>, f32, bool)> = strokes.iter().filter(|s| s.2 == add && !s.0.is_empty()).collect();
++    if mine.is_empty() || w == 0 || h == 0 {
++        return None;
++    }
++    let mut p = Plane::new(w, h);
++    for (pts, r, _) in mine {
++        let r = *r;
++        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
++        for q in pts {
++            x0 = x0.min(q[0]);
++            y0 = y0.min(q[1]);
++            x1 = x1.max(q[0]);
++            y1 = y1.max(q[1]);
++        }
++        let cl = |v: f32, hi: usize| (v.max(0.0) as usize).min(hi);
++        let (bx0, bx1, by0, by1) = (cl((x0 - r).floor(), w), cl((x1 + r).ceil(), w), cl((y0 - r).floor(), h), cl((y1 + r).ceil(), h));
++        for y in by0..by1 {
++            for x in bx0..bx1 {
++                let q = [x as f32 + 0.5, y as f32 + 0.5];
++                let d = if pts.len() == 1 { (q[0] - pts[0][0]).hypot(q[1] - pts[0][1]) } else { polyline_dist(q, pts) };
++                let c = 1.0 - smoothstep(r * 0.6, r, d);
++                let v = &mut p.data[y * w + x];
++                *v = v.max(c);
++            }
++        }
++    }
++    Some(p)
++}
++
++/// `limit` (or no limit) times each face's own factor around it (its oval and neck, feathered; the nearer face where
++/// two meet), or `None` when every face keeps its full strength.
++fn face_factor_plane(faces: &[MeshFace], w: usize, h: usize, limit: Option<&Plane>, k: impl Fn(&MeshFace) -> f32) -> Option<Plane> {
++    if faces.iter().all(|f| k(f) >= 1.0) || w == 0 || h == 0 {
++        return None;
++    }
++    let zones: Vec<([f32; 2], f32, f32, f32)> = faces
++        .iter()
++        .map(|f| {
++            let c = f.centre();
++            ([c[0], c[1] + f.height() * 0.3], f.width * 1.05, f.height() * 1.45, k(f).clamp(0.0, 1.0))
++        })
++        .collect();
++    let mut p = Plane::from_fn(w, h, |x, y| limit.map_or(1.0, |l| l.data.get(y * w + x).copied().unwrap_or(0.0)));
++    for_rows(&mut p.data, w, |y, row| {
++        for (x, v) in row.iter_mut().enumerate() {
++            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++            let near = zones
++                .iter()
++                .map(|(c, rx, ry, kk)| ((((px - c[0]) / rx).powi(2) + ((py - c[1]) / ry).powi(2)).sqrt(), *kk))
++                .min_by(|a, b| a.0.total_cmp(&b.0));
++            if let Some((d, kk)) = near {
++                let inside = 1.0 - smoothstep(0.9, 1.25, d);
++                *v *= 1.0 + (kk - 1.0) * inside;
++            }
++        }
++    });
++    Some(p)
 +}
 +
 +/// The part of a `w`×`h` picture the tone stage can change around `faces` (the oval, the neck, and the widest
@@ -8078,7 +8371,7 @@ index 000000000..d7a10449e
 +    e
 +}
 +
-+fn apply_full(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], excludes: &[ExcludeFace], limit: Option<&Plane>) -> bool {
++fn apply_full(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], excludes: &[ExcludeFace], limit: Option<&Plane>, added: Option<&Plane>) -> bool {
 +    let Some(mut a) = ToneAmounts::of(&s.beauty) else { return true };
 +    let (w, h) = (img.width, img.height);
 +    if faces.is_empty() || w < 4 || h < 4 {
@@ -8088,6 +8381,11 @@ index 000000000..d7a10449e
 +    let gain = if gain.is_finite() { gain } else { 1.0 };
 +    let fw = faces[0].width;
 +    let mut mask = cached_skin_mask(img, gain, faces, excludes);
++    if let Some(a) = added {
++        for (m, a) in mask.data.iter_mut().zip(&a.data) {
++            *m = m.max(*a);
++        }
++    }
 +    mul_limit(&mut mask, limit);
 +
 +    let l = img.map(log_lum);
@@ -8529,6 +8827,8 @@ index 000000000..d7a10449e
 +/// `false` when no face has a mesh: the caller then runs the original warp.
 +pub fn warp(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], eyes: &[WarpFace], limit: Option<&Plane>) -> bool {
 +    let t = std::time::Instant::now();
++    let faces_lim = face_factor_plane(faces, img.width, img.height, limit, |f| f.shape_k);
++    let limit = faces_lim.as_ref().or(limit);
 +    let r = warp_full(img, s, faces, eyes, limit);
 +    if std::env::var_os("LIGHTCRAFT_BEAUTY_PROFILE").is_some() {
 +        eprintln!("[beauty] warp {}x{}: {:.1} ms", img.width, img.height, t.elapsed().as_secs_f64() * 1000.0);
@@ -8605,7 +8905,7 @@ index 000000000..d7a10449e
 +            let t = k as f32 / n as f32 * std::f32::consts::TAU;
 +            pts[i] = [100.0 + 60.0 * t.sin(), 100.0 - 70.0 * t.cos()];
 +        }
-+        let face = MeshFace { pts, width: 120.0, skin: None };
++        let face = MeshFace { pts, width: 120.0, skin: None, skin_k: 1.0, shape_k: 1.0, brush: Default::default() };
 +        let img = Rgb32f::from_fn(w, h, |x, y| {
 +            if y < 60 { [0.02, 0.018, 0.016] } else if x < 60 && y > 120 { [0.12, 0.07, 0.048] } else { [0.42, 0.25, 0.17] }
 +        });
@@ -8629,8 +8929,36 @@ index 000000000..d7a10449e
 +        // past the edge: the edge value, then nothing
 +        assert!(m.at(160.0, 50.0).is_some_and(|v| v > 0.95));
 +        assert!(m.at(230.0, 50.0).is_none());
-+        let s = MeshFace { pts: vec![], width: 1.0, skin: Some(m) }.shifted([100.0, 0.0]);
++        let s = MeshFace { pts: vec![], width: 1.0, skin: Some(m), skin_k: 1.0, shape_k: 1.0, brush: Default::default() }.shifted([100.0, 0.0]);
 +        assert!(s.skin.as_ref().and_then(|m| m.at(40.0, 50.0)).is_some_and(|v| v > 0.95));
++    }
++
++    #[test]
++    fn a_face_of_its_own_strength_scales_only_itself() {
++        let face = |cx: f32, k: f32| {
++            let mut pts = vec![[cx, 100.0f32]; lightcraft_develop::MESH_POINTS];
++            let n = FACE_OVAL.len();
++            for (j, &i) in FACE_OVAL.iter().enumerate() {
++                let t = j as f32 / n as f32 * std::f32::consts::TAU;
++                pts[i] = [cx + 30.0 * t.sin(), 100.0 - 35.0 * t.cos()];
++            }
++            MeshFace { pts, width: 60.0, skin: None, skin_k: k, shape_k: 1.0, brush: Default::default() }
++        };
++        let faces = [face(60.0, 0.0), face(240.0, 1.0)];
++        let p = face_factor_plane(&faces, 300, 200, None, |f| f.skin_k).expect("a face has its own strength");
++        assert!(p.data[100 * 300 + 60] < 0.01, "the skipped face");
++        assert!((p.data[100 * 300 + 240] - 1.0).abs() < 1e-6, "the other face");
++        assert!(face_factor_plane(&faces, 300, 200, None, |f| f.shape_k).is_none());
++    }
++
++    #[test]
++    fn the_brush_covers_its_stroke_softly() {
++        let strokes = vec![(vec![[20.0f32, 50.0], [80.0, 50.0]], 10.0f32, false)];
++        let e = brush_plane(&strokes, 100, 100, false).expect("an erase stroke");
++        assert!(e.data[50 * 100 + 50] > 0.99 && e.data[10 * 100 + 50] == 0.0);
++        let edge = e.data[58 * 100 + 50];
++        assert!(edge > 0.0 && edge < 1.0, "soft edge {edge}");
++        assert!(brush_plane(&strokes, 100, 100, true).is_none());
 +    }
 +
 +    #[test]
@@ -8793,10 +9121,10 @@ index b7d439626..1d8178b65 100644
  lightcraft-geom = { workspace = true }
 diff --git a/crates/ui-egui/locales/beauty/zh-hans.json b/crates/ui-egui/locales/beauty/zh-hans.json
 new file mode 100644
-index 000000000..df6e7fbcb
+index 000000000..d651bba2d
 --- /dev/null
 +++ b/crates/ui-egui/locales/beauty/zh-hans.json
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,95 @@
 +{
 +  "Brush Residual Reflections": "刷选残留反射",
 +  "Reflection Brush Radius": "笔刷半径",
@@ -8869,14 +9197,35 @@ index 000000000..df6e7fbcb
 +  "Standard Quality": "标准",
 +  "High Quality": "高",
 +  "Best Quality": "最高",
-+  "High runs the model again at a larger size for finer detail (about 3× slower); Best also averages a mirrored run (about 6× slower).": "高：再用较大尺寸计算一次，细节更好（约慢 3–4 倍）；最高：另外加一次左右翻转平均（约慢 7 倍）。"
++  "High runs the model again at a larger size for finer detail (about 3× slower); Best also averages a mirrored run (about 6× slower).": "高：再用较大尺寸计算一次，细节更好（约慢 3–4 倍）；最高：另外加一次左右翻转平均（约慢 7 倍）。",
++  "Each face in a group photo": "合照：每张脸",
++  "Find the faces first; they are numbered on the photo": "先检测脸部；照片上会标出编号",
++  "Find faces": "检测脸部",
++  "Face": "脸",
++  "Skip": "略过",
++  "Leave this face untouched": "这张脸不修",
++  "Full": "全套",
++  "Skin": "肤质",
++  "All faces the same": "全部恢复一致",
++  "Beauty brush": "美颜笔刷",
++  "Off": "关闭",
++  "Erase": "擦除",
++  "Add": "加强",
++  "Paint where the photo should stay as it is (a mole, eyelashes, hair)": "涂抹的地方保持原样（痣、睫毛、头发）",
++  "Paint skin the automatic mask missed (smoothing and whitening also apply there)": "涂抹自动遮罩漏掉的皮肤（也会磨皮、美白）",
++  "Brush size": "笔刷大小",
++  "Show strokes": "显示笔刷",
++  "Undo stroke": "撤销一笔",
++  "Clear strokes": "清除笔刷",
++  "Paint on the photo; turn the brush off to move around again": "直接在照片上涂抹；关闭笔刷才能拖动画面",
++  "Body follows whitening": "手和身体跟着美白"
 +}
 diff --git a/crates/ui-egui/locales/beauty/zh-hant.json b/crates/ui-egui/locales/beauty/zh-hant.json
 new file mode 100644
-index 000000000..5ccd61f43
+index 000000000..2fa24a56c
 --- /dev/null
 +++ b/crates/ui-egui/locales/beauty/zh-hant.json
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,144 @@
 +{
 +  "Brush Residual Reflections": "刷選殘留反射",
 +  "Reflection Brush Radius": "筆刷半徑",
@@ -8998,7 +9347,28 @@ index 000000000..5ccd61f43
 +  "Standard Quality": "標準",
 +  "High Quality": "高",
 +  "Best Quality": "最高",
-+  "High runs the model again at a larger size for finer detail (about 3× slower); Best also averages a mirrored run (about 6× slower).": "高：再用較大尺寸計算一次，細節更好（約慢 3–4 倍）；最高：另外加一次左右翻轉平均（約慢 7 倍）。"
++  "High runs the model again at a larger size for finer detail (about 3× slower); Best also averages a mirrored run (about 6× slower).": "高：再用較大尺寸計算一次，細節更好（約慢 3–4 倍）；最高：另外加一次左右翻轉平均（約慢 7 倍）。",
++  "Each face in a group photo": "合照：每張臉",
++  "Find the faces first; they are numbered on the photo": "先偵測臉部；照片上會標出編號",
++  "Find faces": "偵測臉部",
++  "Face": "臉",
++  "Skip": "略過",
++  "Leave this face untouched": "這張臉不修",
++  "Full": "全套",
++  "Skin": "膚質",
++  "All faces the same": "全部恢復一致",
++  "Beauty brush": "美顏筆刷",
++  "Off": "關閉",
++  "Erase": "擦除",
++  "Add": "加強",
++  "Paint where the photo should stay as it is (a mole, eyelashes, hair)": "塗抹的地方保持原樣（痣、睫毛、頭髮）",
++  "Paint skin the automatic mask missed (smoothing and whitening also apply there)": "塗抹自動遮罩漏掉的皮膚（也會磨皮、美白）",
++  "Brush size": "筆刷大小",
++  "Show strokes": "顯示筆刷",
++  "Undo stroke": "復原一筆",
++  "Clear strokes": "清除筆刷",
++  "Paint on the photo; turn the brush off to move around again": "直接在照片上塗抹；關閉筆刷才能拖曳畫面",
++  "Body follows whitening": "手和身體跟著美白"
 +}
 diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
 index 60bd75138..2d46f0862 100644
@@ -9047,18 +9417,19 @@ index 905df6edf..9047fa5cb 100644
      ("view.soloSections", "Solo Mode", None, "Window>Edit Sections"),
      ("tool.brush", "Brush", Some("B"), "Window>Tools"),
 diff --git a/crates/ui-egui/src/panels/detail.rs b/crates/ui-egui/src/panels/detail.rs
-index 71197ae4f..6e8ab617c 100644
+index 71197ae4f..166dc9485 100644
 --- a/crates/ui-egui/src/panels/detail.rs
 +++ b/crates/ui-egui/src/panels/detail.rs
-@@ -15,6 +15,7 @@ use crate::theme::Tokens;
+@@ -15,6 +15,8 @@ use crate::theme::Tokens;
  use crate::widgets::{register, register_geometry};
  
  mod brush;
 +mod anchors;
++pub(crate) mod beauty_brush;
  mod crop;
  mod filmstrip;
  mod geometry;
-@@ -77,6 +78,7 @@ pub enum Gesture {
+@@ -77,6 +79,7 @@ pub enum Gesture {
          handle: u8,
          original: lightcraft_develop::FocusArea,
      },
@@ -9066,7 +9437,7 @@ index 71197ae4f..6e8ab617c 100644
      Brush {
          points: Vec<Point>,
          /// Pen pressure (0..1) at each point; empty when no pen pressure was reported (a mouse) or the
-@@ -405,13 +407,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+@@ -405,13 +408,25 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
      }
      // the line of a wipe over both
      draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, main_turn), line, wipe_agrees);
@@ -9081,6 +9452,7 @@ index 71197ae4f..6e8ab617c 100644
 +        .unwrap_or(img_rect);
 +    let mesh_map = CanvasMap::new(&frame, map_rect);
 +    let anchor_handled = !navigating && anchors::interact(app, ui, &resp, &mesh_map, id, &d);
++    let anchor_handled = anchor_handled || (!navigating && beauty_brush::interact(app, ui, &resp, &mesh_map, &d));
 +    let live = anchor_handled.then(|| app.session.catalog.photo(id).map(|p| p.develop.clone())).flatten();
 +    let over = OverPhoto { photo: &photo, d: live.as_deref().unwrap_or(&d), map: &map, mesh_map: &mesh_map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
      photo_overlays(app, ui, &p, &over);
@@ -9094,7 +9466,7 @@ index 71197ae4f..6e8ab617c 100644
          let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
          tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
      }
-@@ -436,7 +449,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+@@ -436,7 +451,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
      if !fullscreen {
          photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
      }
@@ -9103,7 +9475,7 @@ index 71197ae4f..6e8ab617c 100644
  }
  
  /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
-@@ -527,6 +540,50 @@ fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
+@@ -527,6 +542,60 @@ fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
      }
  }
  
@@ -9113,6 +9485,16 @@ index 71197ae4f..6e8ab617c 100644
 +    let Some(f) = app.ui.face_mesh.as_ref().filter(|f| f.photo == id.0) else { return };
 +    let line = Stroke::new(0.7, Color32::from_rgba_unmultiplied(0, 229, 255, 160));
 +    let dot = Color32::from_rgb(0, 229, 255);
++    // 合照每張臉: the faces numbered left to right, as in the Beauty panel
++    let mut order: Vec<usize> = (0..f.faces.len()).collect();
++    order.sort_by(|&a, &b| (f.faces[a][0] + f.faces[a][2]).total_cmp(&(f.faces[b][0] + f.faces[b][2])));
++    for (n, &i) in order.iter().enumerate() {
++        let m = &f.faces[i];
++        let at = map.screen(Point::new((m[0] + m[2]) * 0.5, m[1]));
++        let at = pos2(at.x, at.y - 12.0);
++        p.circle_filled(at, 10.0, Color32::from_black_alpha(170));
++        p.text(at, egui::Align2::CENTER_CENTER, format!("{}", n + 1), egui::FontId::proportional(13.0), Color32::from_rgb(0, 229, 255));
++    }
 +    for (i, face) in f.faces.iter().enumerate() {
 +        match f.meshes.get(i).filter(|m| lightcraft_faces::mesh::is_mesh_len(m.len())) {
 +            Some(m) => {
@@ -9154,7 +9536,7 @@ index 71197ae4f..6e8ab617c 100644
  /// The photo's face boxes and the name box on them.
  fn face_boxes(
      app: &mut LightcraftApp,
-@@ -1308,6 +1365,7 @@ struct OverPhoto<'a> {
+@@ -1308,6 +1377,7 @@ struct OverPhoto<'a> {
      photo: &'a lightcraft_catalog::Photo,
      d: &'a DevelopSettings,
      map: &'a CanvasMap,
@@ -9162,7 +9544,7 @@ index 71197ae4f..6e8ab617c 100644
      canvas: Rect,
      img_rect: Rect,
      fullscreen: bool,
-@@ -1329,6 +1387,9 @@ fn photo_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
+@@ -1329,6 +1399,9 @@ fn photo_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
      if app.ui.face_boxes && !o.crop_transformed {
          face_boxes(app, ui, p, o.map, o.photo, o.d);
      }
@@ -9345,6 +9727,104 @@ index 000000000..3960d3afb
 +    }},"label":"Align face anchors"}),
 +    );
 +}
+diff --git a/crates/ui-egui/src/panels/detail/beauty_brush.rs b/crates/ui-egui/src/panels/detail/beauty_brush.rs
+new file mode 100644
+index 000000000..5a37dff91
+--- /dev/null
++++ b/crates/ui-egui/src/panels/detail/beauty_brush.rs
+@@ -0,0 +1,92 @@
++//! 美顏筆刷 on the canvas (the `beauty` branch): paint strokes that erase the beauty work, or add skin work where the
++//! automatic mask missed it. The tool's state lives in egui memory ([`Tool`]); a stroke is committed on release.
++use super::*;
++use lightcraft_develop::BeautyStroke;
++
++/// The brush tool: mode 0 off, 1 erase, 2 add; radius in % of the picture's long side.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct Tool {
++    pub mode: u8,
++    pub radius: f32,
++    pub show: bool,
++}
++
++impl Default for Tool {
++    fn default() -> Self {
++        Tool { mode: 0, radius: 3.0, show: true }
++    }
++}
++
++pub(crate) fn tool_id() -> egui::Id {
++    egui::Id::new("beauty-brush-tool")
++}
++
++pub(crate) fn tool(ctx: &egui::Context) -> Tool {
++    ctx.data(|d| d.get_temp::<Tool>(tool_id())).unwrap_or_default()
++}
++
++pub(super) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) -> bool {
++    let t = tool(ui.ctx());
++    let live_id = egui::Id::new("beauty-brush-live");
++    if t.mode == 0 || app.ui.right != RightPanel::Edit || app.ui.fullscreen {
++        ui.ctx().data_mut(|m| m.remove::<BeautyStroke>(live_id));
++        return false;
++    }
++    let long = map.rect.width().max(map.rect.height());
++    let painter = ui.painter().with_clip_rect(map.rect.intersect(ui.clip_rect()));
++    let draw = |s: &BeautyStroke, alpha: u8| {
++        let c = if s.add { egui::Color32::from_rgba_unmultiplied(60, 220, 120, alpha) } else { egui::Color32::from_rgba_unmultiplied(255, 70, 85, alpha) };
++        let r = s.radius * long;
++        let pts: Vec<Pos2> = s.points.iter().map(|q| map.screen(Point::new(f64::from(q[0]), f64::from(q[1])))).collect();
++        for q in &pts {
++            painter.circle_filled(*q, r, c);
++        }
++        for pair in pts.windows(2) {
++            painter.line_segment([pair[0], pair[1]], egui::Stroke::new(2.0 * r, c));
++        }
++    };
++    if t.show {
++        for s in &d.beauty.brush {
++            draw(s, 55);
++        }
++    }
++    let norm = |p: Pos2| {
++        let n = map.norm(p);
++        [n.x as f32, n.y as f32]
++    };
++    let primary = egui::PointerButton::Primary;
++    let mut live = ui.ctx().data(|m| m.get_temp::<BeautyStroke>(live_id));
++    if let Some(pos) = resp.interact_pointer_pos().filter(|p| map.rect.contains(*p)) {
++        if (resp.drag_started_by(primary) || resp.clicked_by(primary)) && live.is_none() && d.beauty.brush.len() < 256 {
++            let start = ui.input(|i| i.pointer.press_origin()).filter(|p| map.rect.contains(*p)).unwrap_or(pos);
++            live = Some(BeautyStroke { radius: t.radius / 100.0, add: t.mode == 2, points: vec![norm(start)] });
++        }
++        if let Some(s) = live.as_mut()
++            && resp.dragged_by(primary)
++            && s.points.len() < 4096
++            && s.points.last().is_some_and(|q| map.screen(Point::new(f64::from(q[0]), f64::from(q[1]))).distance(pos) >= 2.0)
++        {
++            s.points.push(norm(pos));
++        }
++    }
++    if let Some(s) = &live {
++        draw(s, 90);
++    }
++    if !resp.dragged_by(primary) && !resp.is_pointer_button_down_on() {
++        if let Some(s) = live.take() {
++            let mut all = d.beauty.brush.clone();
++            all.push(s);
++            let _ = app.run("develop.merge", json!({"settings": {"beauty": {"brush": all}}, "label": "Beauty brush"}));
++        }
++    }
++    match live {
++        Some(s) => {
++            ui.ctx().data_mut(|m| m.insert_temp(live_id, s));
++        }
++        None => ui.ctx().data_mut(|m| m.remove::<BeautyStroke>(live_id)),
++    }
++    if let Some(pos) = resp.hover_pos().filter(|p| map.rect.contains(*p)) {
++        painter.circle_stroke(pos, long * t.radius / 100.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
++    }
++    resp.contains_pointer() || resp.dragged()
++}
 diff --git a/crates/ui-egui/src/panels/detail/retouch.rs b/crates/ui-egui/src/panels/detail/retouch.rs
 index 2e74a7d3a..64a69b361 100644
 --- a/crates/ui-egui/src/panels/detail/retouch.rs
@@ -9383,10 +9863,10 @@ index 14356e4b4..d224d5721 100644
              control(app, ui, d, c, true);
 diff --git a/crates/ui-egui/src/panels/edit/beauty.rs b/crates/ui-egui/src/panels/edit/beauty.rs
 new file mode 100644
-index 000000000..d59c122af
+index 000000000..0608d1a5a
 --- /dev/null
 +++ b/crates/ui-egui/src/panels/edit/beauty.rs
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,478 @@
 +//! The beauty branch: the Edit panel's Beauty section (skin, makeup, eyes, face data). Kept in
 +//! its own file so the shipped `edit.rs` merges cleanly with each LightCraft release.
 +
@@ -9396,7 +9876,9 @@ index 000000000..d59c122af
 +pub(super) fn section_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
 +    section(app, ui, d, "beauty", "Beauty", |app, ui, d| {
 +        beauty_styles(app, ui, d);
-+        for c in ["beauty.smooth", "beauty.whiten"] {
++        per_face(app, ui, d, id);
++        beauty_brush(app, ui, d);
++        for c in ["beauty.smooth", "beauty.whiten", "beauty.body_tone"] {
 +            control(app, ui, d, c, true);
 +        }
 +        sub_title(ui, crate::i18n::tr("Skin details"));
@@ -9757,6 +10239,110 @@ index 000000000..d59c122af
 +    });
 +    if let Some((cmd, p)) = run {
 +        let _ = app.run(cmd, p);
++    }
++}
++
++/// 合照每張臉: each detected face's own skin and shape strength (numbered left to right, as on the photo).
++fn per_face(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
++    let data = app.ui.face_mesh.as_ref().filter(|f| f.photo == id.0).cloned();
++    let mut measure = false;
++    let mut list = d.beauty.per_face.clone();
++    let mut changed = false;
++    egui::CollapsingHeader::new(crate::i18n::tr("Each face in a group photo"))
++        .id_salt("beauty_per_face")
++        .default_open(!d.beauty.per_face.is_empty())
++        .show(ui, |ui| {
++            let Some(f) = data.as_ref().filter(|f| !f.faces.is_empty()) else {
++                ui.label(RichText::new(crate::i18n::tr("Find the faces first; they are numbered on the photo")).small());
++                measure = ui.small_button(crate::i18n::tr("Find faces")).clicked();
++                return;
++            };
++            let mut order: Vec<usize> = (0..f.faces.len()).collect();
++            order.sort_by(|&a, &b| (f.faces[a][0] + f.faces[a][2]).total_cmp(&(f.faces[b][0] + f.faces[b][2])));
++            for (n, &i) in order.iter().enumerate() {
++                let m = &f.faces[i];
++                let (cx, cy) = ((m[0] + m[2]) * 0.5, (m[1] + m[3]) * 0.5);
++                let (skin, shape) = d.beauty.face_factors(m);
++                let (mut skin, mut shape) = (f64::from(skin) * 100.0, f64::from(shape) * 100.0);
++                ui.horizontal(|ui| {
++                    ui.label(RichText::new(format!("{} {}", crate::i18n::tr("Face"), n + 1)).strong());
++                    if ui.small_button(crate::i18n::tr("Skip")).on_hover_text(crate::i18n::tr("Leave this face untouched")).clicked() {
++                        skin = 0.0;
++                        shape = 0.0;
++                        changed = true;
++                    }
++                    if ui.small_button(crate::i18n::tr("Full")).clicked() {
++                        skin = 100.0;
++                        shape = 100.0;
++                        changed = true;
++                    }
++                });
++                changed |= ui.add(egui::Slider::new(&mut skin, 0.0..=100.0).text(crate::i18n::tr("Skin")).suffix("%")).changed();
++                changed |= ui.add(egui::Slider::new(&mut shape, 0.0..=100.0).text(crate::i18n::tr("Face shape")).suffix("%")).changed();
++                let r = (m[2] - m[0]).abs().max((m[3] - m[1]).abs()) * 0.6;
++                list.retain(|a| ((a.x - cx).powi(2) + (a.y - cy).powi(2)).sqrt() >= r);
++                if skin < 100.0 || shape < 100.0 {
++                    list.push(lightcraft_develop::FaceAdjust { x: cx, y: cy, skin, shape });
++                }
++            }
++            if !d.beauty.per_face.is_empty() && ui.small_button(crate::i18n::tr("All faces the same")).clicked() {
++                list.clear();
++                changed = true;
++            }
++        });
++    if changed && list != d.beauty.per_face {
++        let _ = app.run("develop.merge", json!({"settings": {"beauty": {"per_face": list}}, "label": "Face strength"}));
++    }
++    if measure {
++        match app.run("beauty.faceMesh", json!({"ids": [id.0]})) {
++            Ok(v) => {
++                app.ui.face_mesh = v.get("photos").and_then(|p| p.get(0)).and_then(crate::state::FaceData::from_json);
++                app.ui.show_face_mesh = true;
++            }
++            Err(e) => log::warn!("beauty: could not find the faces: {e}"),
++        }
++    }
++}
++
++/// 美顏筆刷: erase the beauty work from a spot (a mole to keep) or add skin work where the mask missed (a hand).
++fn beauty_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
++    use crate::panels::detail::beauty_brush::{tool, tool_id};
++    let mut t = tool(ui.ctx());
++    let before = t.clone();
++    let mut strokes = d.beauty.brush.clone();
++    let mut changed = false;
++    egui::CollapsingHeader::new(crate::i18n::tr("Beauty brush"))
++        .id_salt("beauty_brush")
++        .default_open(!d.beauty.brush.is_empty())
++        .show(ui, |ui| {
++            ui.horizontal(|ui| {
++                ui.selectable_value(&mut t.mode, 0, crate::i18n::tr("Off"));
++                ui.selectable_value(&mut t.mode, 1, crate::i18n::tr("Erase"))
++                    .on_hover_text(crate::i18n::tr("Paint where the photo should stay as it is (a mole, eyelashes, hair)"));
++                ui.selectable_value(&mut t.mode, 2, crate::i18n::tr("Add"))
++                    .on_hover_text(crate::i18n::tr("Paint skin the automatic mask missed (smoothing and whitening also apply there)"));
++            });
++            ui.add(egui::Slider::new(&mut t.radius, 0.5..=12.0).text(crate::i18n::tr("Brush size")).suffix("%"));
++            ui.horizontal(|ui| {
++                ui.checkbox(&mut t.show, crate::i18n::tr("Show strokes"));
++                if ui.add_enabled(!strokes.is_empty(), egui::Button::new(crate::i18n::tr("Undo stroke")).small()).clicked() {
++                    strokes.pop();
++                    changed = true;
++                }
++                if ui.add_enabled(!strokes.is_empty(), egui::Button::new(crate::i18n::tr("Clear strokes")).small()).clicked() {
++                    strokes.clear();
++                    changed = true;
++                }
++            });
++            if t.mode != 0 {
++                ui.label(RichText::new(crate::i18n::tr("Paint on the photo; turn the brush off to move around again")).small());
++            }
++        });
++    if t != before {
++        ui.ctx().data_mut(|m| m.insert_temp(tool_id(), t));
++    }
++    if changed {
++        let _ = app.run("develop.merge", json!({"settings": {"beauty": {"brush": strokes}}, "label": "Beauty brush"}));
 +    }
 +}
 diff --git a/crates/ui-egui/src/panels/right.rs b/crates/ui-egui/src/panels/right.rs

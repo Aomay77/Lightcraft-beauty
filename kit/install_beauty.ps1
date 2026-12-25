@@ -23,8 +23,17 @@ if (-not $admin) {
         $cfg = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $helper, "-Action", "Configure", "-KitRoot", $here)
         if ($Target) { $cfg += @("-TargetDir", $Target) }
         & powershell @cfg
-        Read-Host "按 Enter 結束"
     }
+    # 美顏比較圖：「圖片\LightCraft美顏比較」裡有照片時，用新版自動各輸出一次（只在這台電腦處理）
+    $samples = Join-Path ([Environment]::GetFolderPath("MyPictures")) "LightCraft美顏比較"
+    $compare = Join-Path $here "beauty_compare.ps1"
+    if (-not $Restore -and $p.ExitCode -eq 0 -and (Test-Path $compare) -and (Test-Path $samples) -and
+        (Get-ChildItem $samples -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Write-Host ""
+        Write-Host "產生美顏比較圖…"
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $compare -Samples $samples
+    }
+    if (-not $Restore -and $p.ExitCode -eq 0 -and ((Test-Path $ld) -or (Test-Path $samples))) { Read-Host "按 Enter 結束" }
     exit $p.ExitCode
 }
 

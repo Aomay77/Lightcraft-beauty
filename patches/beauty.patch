@@ -12,10 +12,10 @@ index 79c0a4ab1..54fb5cb5b 100644
      let id = r["imported"][0].as_u64().ok_or_else(|| format!("{input}: not a readable photo"))?;
 diff --git a/crates/develop/src/beauty.rs b/crates/develop/src/beauty.rs
 new file mode 100644
-index 000000000..4d123e16f
+index 000000000..7ba1402d6
 --- /dev/null
 +++ b/crates/develop/src/beauty.rs
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,411 @@
 +//! Beauty: portrait skin smoothing, whitening, face slimming and eye enlarging (the `beauty`
 +//! branch). All 0 (off) to 100.
 +
@@ -121,6 +121,39 @@ index 000000000..4d123e16f
 +    pub pupil_lum: f64,
 +    /// Teeth whitening (牙齒美白), 0..100: lift and desaturate bright low-chroma pixels inside the mouth.
 +    pub teeth: f64,
++    /// 黑眼圈／淚溝 (dark circles), 0..100: lift and neutralise the under-eye shadow.
++    pub dark_circles: f64,
++    /// 法令紋 (smile lines), 0..100: soften the crease from nose to mouth corner.
++    pub nasolabial: f64,
++    /// 去油光 (shine), 0..100: pull down oily highlights on the skin.
++    pub shine: f64,
++    /// 眼白提亮 (eye whites), 0..100: brighten and clear the whites of the eyes.
++    pub eye_white: f64,
++    /// 瘦臉頰 (cheeks), 0..100: narrow the cheeks below the cheekbones.
++    pub cheek: f64,
++    /// 下顎線／V 臉 (jawline), 0..100: pull the jaw angles in and up.
++    pub jaw: f64,
++    /// 下巴 (chin), -100..100: shorter (−) or longer and finer (+).
++    pub chin: f64,
++    /// 鼻翼 (nose width), 0..100: narrow the nostrils.
++    pub nose_width: f64,
++    /// 嘴巴大小 (mouth size), -100..100.
++    pub mouth_size: f64,
++    /// 眼袋 (eye bags), 0..100: flatten the puffiness under the eyes.
++    pub eye_bags: f64,
++    /// 臥蠶 (aegyo-sal), 0..100: a soft highlight just under the lower lid.
++    pub aegyo: f64,
++    /// 毛孔細緻 (pores), 0..100: make the pores finer without more smoothing.
++    pub pores: f64,
++    /// 去泛紅 (redness), 0..100: calm red patches and flushed cheeks.
++    pub redness: f64,
++    /// 立體修容 (contour), 0..100: shade under the cheekbones and along the jaw, highlight cheekbones, forehead and chin.
++    pub contour: f64,
++    /// 眼神光 (catchlight), 0..100: a small light in each iris.
++    pub catchlight: f64,
++    /// 自動依膚況調整: scale the skin sliders by what each photo needs (blemishes, shadows, shine).
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    pub auto: bool,
 +    /// The faces found on the photo, [FaceMarks] in normalized oriented coordinates (the
 +    /// uncropped photo, 0..1, y down). Filled by the engine for a render, never saved: None = not
 +    /// looked for or none found, and the mask is skin tone over the whole photo.
@@ -139,6 +172,10 @@ index 000000000..4d123e16f
 +    /// Filled by the engine, never saved.
 +    #[serde(skip)]
 +    pub mesh: Option<std::sync::Arc<Vec<FaceMesh>>>,
++    /// The AI face parsing of each face in `faces` (same order; `None` for a face it was not run on): its skin
++    /// probability, so hair, hands and glasses over a face are left alone. Filled by the engine, never saved.
++    #[serde(skip)]
++    pub parse: Option<std::sync::Arc<Vec<Option<FaceParse>>>>,
 +    /// 手動校正: when the automatic face mesh is off, a manual pose correction on top of it
 +    /// (see [Beauty::pose_mesh]). Photo-specific: never copied by `beauty.copy`.
 +    pub mesh_manual: bool,
@@ -165,8 +202,27 @@ index 000000000..4d123e16f
 +pub type FaceMesh = Vec<[f32; 2]>;
 +/// Points in a [FaceMesh].
 +pub const MESH_POINTS: usize = 468;
++/// Points in a [FaceMesh] from the Face Landmarker: the mesh, then five per iris (468-472, 473-477).
++pub const MESH_IRIS_POINTS: usize = 478;
++
++/// Whether `m` has a full mesh's count of points (with or without the irises).
++pub fn is_mesh(m: &[[f32; 2]]) -> bool {
++    m.len() == MESH_POINTS || m.len() == MESH_IRIS_POINTS
++}
 +/// The default eyeshadow hue (OkLab degrees): an earthy brown.
 +pub const EYESHADOW_HUE: f64 = 55.0;
++
++/// The skin probability of one face from the AI face parser, on a square grid over a crop: grid `(u, v)` (0 to 1)
++/// lies at `origin + u·ux + v·uy` in fractions of the uncropped, oriented photo (like [FaceMarks]).
++#[derive(Clone, Debug, PartialEq, Default)]
++pub struct FaceParse {
++    pub origin: [f32; 2],
++    pub ux: [f32; 2],
++    pub uy: [f32; 2],
++    /// `side`×`side` probabilities, 0-255, rows top to bottom.
++    pub side: usize,
++    pub skin: Vec<u8>,
++}
 +
 +/// One detected face: box `[x0, y0, x1, y1]` then five landmarks `(x, y)` (YuNet order: the
 +/// subject's right eye, left eye, nose tip, right and left mouth corner).
@@ -207,10 +263,27 @@ index 000000000..4d123e16f
 +            pupil_sat: 0.0,
 +            pupil_lum: 0.0,
 +            teeth: 0.0,
++            dark_circles: 0.0,
++            nasolabial: 0.0,
++            shine: 0.0,
++            eye_white: 0.0,
++            cheek: 0.0,
++            jaw: 0.0,
++            chin: 0.0,
++            nose_width: 0.0,
++            mouth_size: 0.0,
++            eye_bags: 0.0,
++            aegyo: 0.0,
++            pores: 0.0,
++            redness: 0.0,
++            contour: 0.0,
++            catchlight: 0.0,
++            auto: false,
 +            mask: None,
 +            protect: false,
 +            faces: None,
 +            mesh: None,
++            parse: None,
 +            mesh_manual: false,
 +            mesh_anchors: false,
 +            mesh_pins: Vec::new(),
@@ -254,6 +327,22 @@ index 000000000..4d123e16f
 +            && self.pupil_sat == 0.0
 +            && self.pupil_lum == 0.0
 +            && self.teeth == 0.0
++            && self.dark_circles == 0.0
++            && self.nasolabial == 0.0
++            && self.shine == 0.0
++            && self.eye_white == 0.0
++            && self.cheek == 0.0
++            && self.jaw == 0.0
++            && self.chin == 0.0
++            && self.nose_width == 0.0
++            && self.mouth_size == 0.0
++            && self.eye_bags == 0.0
++            && self.aegyo == 0.0
++            && self.pores == 0.0
++            && self.redness == 0.0
++            && self.contour == 0.0
++            && self.catchlight == 0.0
++            && !self.auto
 +            && self.mask.is_none()
 +            && !self.protect
 +            && !self.mesh_anchors && self.mesh_pins.is_empty()
@@ -265,7 +354,9 @@ index 000000000..4d123e16f
 +    pub fn active(&self) -> bool {
 +        [self.smooth, self.whiten, self.slim, self.eyes, self.lipstick, self.blush, self.skin_tone.abs(), self.eyeshadow, self.lashes,
 +            self.liner, self.nose_contour, self.nose_highlight,
-+            self.iris_hue.abs(), self.iris_sat.abs(), self.iris_lum.abs(), self.pupil_hue.abs(), self.pupil_sat.abs(), self.pupil_lum.abs(), self.teeth]
++            self.iris_hue.abs(), self.iris_sat.abs(), self.iris_lum.abs(), self.pupil_hue.abs(), self.pupil_sat.abs(), self.pupil_lum.abs(), self.teeth,
++            self.dark_circles, self.nasolabial, self.shine, self.eye_white, self.cheek, self.jaw, self.chin.abs(), self.nose_width, self.mouth_size.abs(),
++            self.eye_bags, self.aegyo, self.pores, self.redness, self.contour, self.catchlight]
 +            .iter()
 +            .any(|v| v.is_finite() && *v > 0.0)
 +    }
@@ -300,7 +391,7 @@ index 000000000..4d123e16f
 +    /// un-projected with the automatic [MESH_FOV], rotated (pitch, yaw, roll) about the face centre,
 +    /// re-projected with `mesh_fov`, then moved by `mesh_move_*` percent of the face width.
 +    pub fn pose_mesh(&self, pts: &mut [[f32; 2]]) {
-+        if !self.mesh_manual || pts.len() != MESH_POINTS || !pts.iter().flatten().all(|v| v.is_finite()) {
++        if !self.mesh_manual || !is_mesh(pts) || !pts.iter().flatten().all(|v| v.is_finite()) {
 +            return;
 +        }
 +        if self.mesh_fov == MESH_FOV && [self.mesh_rot_x,self.mesh_rot_y,self.mesh_rot_z,self.mesh_move_x,self.mesh_move_y].iter().all(|v|*v==0.0) {
@@ -338,14 +429,14 @@ index 000000000..4d123e16f
 +}
 diff --git a/crates/develop/src/beauty/anchors.rs b/crates/develop/src/beauty/anchors.rs
 new file mode 100644
-index 000000000..8eb7fdba1
+index 000000000..7469e72a0
 --- /dev/null
 +++ b/crates/develop/src/beauty/anchors.rs
 @@ -0,0 +1,297 @@
 +//! Pin alignment: bounded damped Gauss-Newton camera fit followed by compact, interpolating RBF.
 +//! Operates in the caller's uniform metric (pixels/screen points). Targets are mapped from the
 +//! oriented photo with exactly the same mapping as the detected landmarks, including crop/rotation.
-+use super::{Beauty, FaceMesh, MESH_FOV, MESH_POINTS};
++use super::{Beauty, FaceMesh, MESH_FOV, MESH_POINTS, is_mesh};
 +use serde::{Deserialize, Serialize};
 +
 +#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -363,7 +454,7 @@ index 000000000..8eb7fdba1
 +    f64::from((m[234][0] - m[454][0]).hypot(m[234][1] - m[454][1])).max(1e-5)
 +}
 +fn valid(m: &[[f32; 2]]) -> bool {
-+    m.len() == MESH_POINTS && m.iter().flatten().all(|v| v.is_finite())
++    is_mesh(m) && m.iter().flatten().all(|v| v.is_finite())
 +}
 +fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
 +    let n = b.len();
@@ -640,7 +731,7 @@ index 000000000..8eb7fdba1
 +    }
 +}
 diff --git a/crates/develop/src/controls.rs b/crates/develop/src/controls.rs
-index 7ed12a4d3..c95f8275f 100644
+index 7ed12a4d3..d0f4e4114 100644
 --- a/crates/develop/src/controls.rs
 +++ b/crates/develop/src/controls.rs
 @@ -31,6 +31,7 @@ pub enum Section {
@@ -659,7 +750,7 @@ index 7ed12a4d3..c95f8275f 100644
          }
      }
  }
-@@ -253,6 +255,37 @@ controls! {
+@@ -253,6 +255,52 @@ controls! {
      "effects.texture" => effects.texture, "Texture", Effects, -100, 100, 0, 1, 0, Centered;
      "effects.clarity" => effects.clarity, "Clarity", Effects, -100, 100, 0, 1, 0, Centered;
      "effects.dehaze" => effects.dehaze, "Dehaze", Effects, -100, 100, 0, 1, 0, Centered;
@@ -687,6 +778,21 @@ index 7ed12a4d3..c95f8275f 100644
 +    "beauty.pupil_sat" => beauty.pupil_sat, "Pupil saturation", Beauty, -100, 100, 0, 1, 0, Centered;
 +    "beauty.pupil_lum" => beauty.pupil_lum, "Pupil luminance", Beauty, -100, 100, 0, 1, 0, Centered;
 +    "beauty.teeth" => beauty.teeth, "Teeth whitening", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.dark_circles" => beauty.dark_circles, "Dark circles", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.nasolabial" => beauty.nasolabial, "Smile lines", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.shine" => beauty.shine, "Shine", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.eye_white" => beauty.eye_white, "Eye whites", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.cheek" => beauty.cheek, "Cheeks", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.jaw" => beauty.jaw, "V jawline", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.chin" => beauty.chin, "Chin", Beauty, -100, 100, 0, 1, 0, Centered;
++    "beauty.nose_width" => beauty.nose_width, "Nose width", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.mouth_size" => beauty.mouth_size, "Mouth size", Beauty, -100, 100, 0, 1, 0, Centered;
++    "beauty.eye_bags" => beauty.eye_bags, "Eye bags", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.aegyo" => beauty.aegyo, "Aegyo-sal", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.pores" => beauty.pores, "Pores", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.redness" => beauty.redness, "Redness", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.contour" => beauty.contour, "Contour", Beauty, 0, 100, 0, 1, 0, Plain;
++    "beauty.catchlight" => beauty.catchlight, "Catchlight", Beauty, 0, 100, 0, 1, 0, Plain;
 +    "beauty.mesh_fov" => beauty.mesh_fov, "Mesh FOV", Beauty, 10, 120, 40, 1, 0, Plain;
 +    "beauty.mesh_rot_x" => beauty.mesh_rot_x, "Mesh rotate X (pitch)", Beauty, -60, 60, 0, 0.5, 1, Centered;
 +    "beauty.mesh_rot_y" => beauty.mesh_rot_y, "Mesh rotate Y (yaw)", Beauty, -60, 60, 0, 0.5, 1, Centered;
@@ -698,7 +804,7 @@ index 7ed12a4d3..c95f8275f 100644
      "vignette.midpoint" => vignette.midpoint, "Midpoint", Vignette, 0, 100, 50, 1, 0, Plain;
      "vignette.roundness" => vignette.roundness, "Roundness", Vignette, -100, 100, 0, 1, 0, Centered;
 diff --git a/crates/develop/src/lib.rs b/crates/develop/src/lib.rs
-index 32c2056db..a4333390c 100644
+index 32c2056db..6cf2b5912 100644
 --- a/crates/develop/src/lib.rs
 +++ b/crates/develop/src/lib.rs
 @@ -6,13 +6,15 @@
@@ -711,7 +817,7 @@ index 32c2056db..a4333390c 100644
  pub mod segmask;
  pub mod settings;
  
-+pub use beauty::{MeshPin, DEFAULT_MESH_PINS, MAX_MESH_PINS, Beauty, EyeshadowStyle, FaceMarks, FaceMesh, LashStyle, LinerColor, MESH_FOV, MESH_POINTS, MESH_POSE_KEYS};
++pub use beauty::{MeshPin, DEFAULT_MESH_PINS, MAX_MESH_PINS, Beauty, EyeshadowStyle, FaceMarks, FaceMesh, FaceParse, LashStyle, LinerColor, MESH_FOV, MESH_IRIS_POINTS, MESH_POINTS, MESH_POSE_KEYS, is_mesh};
  pub use controls::{CONTROLS, ControlSpec, Section, Track};
 -pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
 +pub use presets::{Preset, SettingsGroup, apply_beauty, extract_beauty, apply_partial, extract_groups, preset_settings};
@@ -727,7 +833,7 @@ index 32c2056db..a4333390c 100644
              return std::borrow::Cow::Borrowed(self);
          }
          let mut d = self.clone();
-@@ -214,6 +216,34 @@ impl DevelopSettings {
+@@ -214,6 +216,50 @@ impl DevelopSettings {
          if off("detail") {
              d.reset_section(Section::Detail);
          }
@@ -758,6 +864,22 @@ index 32c2056db..a4333390c 100644
 +            d.beauty.pupil_sat = 0.0;
 +            d.beauty.pupil_lum = 0.0;
 +            d.beauty.teeth = 0.0;
++            d.beauty.dark_circles = 0.0;
++            d.beauty.nasolabial = 0.0;
++            d.beauty.shine = 0.0;
++            d.beauty.eye_white = 0.0;
++            d.beauty.cheek = 0.0;
++            d.beauty.jaw = 0.0;
++            d.beauty.chin = 0.0;
++            d.beauty.nose_width = 0.0;
++            d.beauty.mouth_size = 0.0;
++            d.beauty.eye_bags = 0.0;
++            d.beauty.aegyo = 0.0;
++            d.beauty.pores = 0.0;
++            d.beauty.redness = 0.0;
++            d.beauty.contour = 0.0;
++            d.beauty.catchlight = 0.0;
++            d.beauty.auto = false;
 +        }
          std::borrow::Cow::Owned(d)
      }
@@ -785,7 +907,7 @@ index 5374b36ac..7e03fc4b9 100644
  pub fn deep_merge(base: &mut Value, patch: &Value) {
      match (base, patch) {
 diff --git a/crates/develop/src/settings.rs b/crates/develop/src/settings.rs
-index f3a521486..e0613463d 100644
+index f3a521486..6404887c1 100644
 --- a/crates/develop/src/settings.rs
 +++ b/crates/develop/src/settings.rs
 @@ -232,6 +232,12 @@ pub struct DevelopSettings {
@@ -810,7 +932,7 @@ index f3a521486..e0613463d 100644
              disabled_sections: Vec::new(),
          }
      }
-@@ -435,6 +443,40 @@ pub struct NegativeMeasurement {
+@@ -435,6 +443,48 @@ pub struct NegativeMeasurement {
      pub balance: [f64; 3],
  }
  
@@ -823,6 +945,14 @@ index f3a521486..e0613463d 100644
 +    pub strokes: Vec<ReflectionStroke>,
 +    /// Crop and orientation at the time the mask was painted.
 +    pub frame: Option<u64>,
++    /// 品質: 0 standard (the model at ≤960 px), 1 high (also at ≤1536 px for detail, its broad parts from the
++    /// standard pass), 2 best (high, each pass averaged with a mirrored run).
++    #[serde(default, skip_serializing_if = "is_zero_u8")]
++    pub quality: u8,
++}
++
++fn is_zero_u8(v: &u8) -> bool {
++    *v == 0
 +}
 +
 +#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -902,10 +1032,10 @@ index 8e389db92..9b137fc14 100644
          v.extend(activity::specs());
 diff --git a/crates/engine/src/cmd/beauty_faces.rs b/crates/engine/src/cmd/beauty_faces.rs
 new file mode 100644
-index 000000000..411435d05
+index 000000000..0402f8294
 --- /dev/null
 +++ b/crates/engine/src/cmd/beauty_faces.rs
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,625 @@
 +//! Faces for the beauty stage (the `beauty` branch). A render of a photo that uses Beauty gets
 +//! the faces YuNet finds on it in `beauty.faces`, so the skin mask covers faces and necks only.
 +//! They are found once per photo (and orientation / size) and kept for the session, so a slider
@@ -931,10 +1061,15 @@ index 000000000..411435d05
 +pub(crate) struct Found {
 +    pub faces: Arc<Vec<lightcraft_develop::FaceMarks>>,
 +    pub meshes: Option<Arc<Vec<lightcraft_develop::FaceMesh>>>,
++    /// The AI face parsing of each face (None: the parser is not installed).
++    pub parses: Option<Arc<Vec<Option<lightcraft_develop::FaceParse>>>>,
 +}
 +static FOUND: Mutex<Option<HashMap<Key, Found>>> = Mutex::new(None);
 +/// The face mesh loaded last, and from where.
 +static MESHER: Mutex<Option<(std::path::PathBuf, Arc<lightcraft_faces::mesh::Mesher>)>> = Mutex::new(None);
++/// The face parser loaded last: from where and its file's (length, modified time), or the reason it was refused.
++type LoadedParser = (std::path::PathBuf, (u64, Option<std::time::SystemTime>), Option<Arc<lightcraft_faces::parse::Parser>>);
++static PARSER: Mutex<Option<LoadedParser>> = Mutex::new(None);
 +
 +thread_local! {
 +    /// Set while the detection render runs (it must not look for faces itself).
@@ -954,13 +1089,14 @@ index 000000000..411435d05
 +    let mut d = (**settings).clone();
 +    d.beauty.faces = Some(found.faces);
 +    d.beauty.mesh = found.meshes;
++    d.beauty.parse = found.parses;
 +    Some(Arc::new(d))
 +}
 +
 +/// The photo's faces and meshes, found once and kept.
 +pub(crate) fn found(s: &mut crate::Session, id: PhotoId) -> Option<Found> {
 +    let p = s.catalog.photo(id)?;
-+    let key: Key = (id.0, format!("mesh2-{:?}", p.develop.orientation), p.width, p.height);
++    let key: Key = (id.0, format!("mesh3-{:?}", p.develop.orientation), p.width, p.height);
 +    let known = FOUND.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|m| m.get(&key).cloned());
 +    Some(match known {
 +        Some(f) => f,
@@ -984,11 +1120,13 @@ index 000000000..411435d05
 +
 +/// The installed face mesh, loaded once (`None`: not installed or unusable).
 +fn mesher(s: &crate::Session) -> Option<Arc<lightcraft_faces::mesh::Mesher>> {
-+    let home = s.face_models_dir.as_deref()?.join(lightcraft_faces::known::FACEMESH_ID);
++    let dir = s.face_models_dir.as_deref()?;
++    // the 478-point landmarker (with irises) when installed, else the 468-point mesh
++    let home = [lightcraft_faces::known::FACEMESH_IRIS_ID, lightcraft_faces::known::FACEMESH_ID]
++        .iter()
++        .map(|id| dir.join(id))
++        .find(|h| h.join("model.onnx").is_file() && h.join("face-model.json").is_file())?;
 +    let path = home.join("model.onnx");
-+    if !path.is_file() || !home.join("face-model.json").is_file() {
-+        return None;
-+    }
 +    let mut loaded = MESHER.lock().unwrap_or_else(PoisonError::into_inner);
 +    if let Some((p, m)) = loaded.as_ref()
 +        && *p == path
@@ -1010,11 +1148,45 @@ index 000000000..411435d05
 +    Some(m)
 +}
 +
++/// The installed AI face parser (`<face models>/faceparse-r18/model.onnx`, checked against its SHA-256 once per
++/// file version), or `None`.
++fn parser(s: &crate::Session) -> Option<Arc<lightcraft_faces::parse::Parser>> {
++    let path = s.face_models_dir.as_deref()?.join(lightcraft_faces::parse::ID).join("model.onnx");
++    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
++    let stamp = (meta.len(), meta.modified().ok());
++    let mut loaded = PARSER.lock().unwrap_or_else(PoisonError::into_inner);
++    if let Some((p, st, m)) = loaded.as_ref()
++        && *p == path
++        && *st == stamp
++    {
++        return m.clone();
++    }
++    let m = (|| {
++        if meta.len() > 96 << 20 {
++            return Err("far too big".to_string());
++        }
++        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
++        if lightcraft_faces::hash::sha256_hex(&bytes) != lightcraft_faces::parse::SHA256 {
++            return Err("not the expected file (SHA-256 differs)".to_string());
++        }
++        lightcraft_faces::parse::Parser::new(&bytes).map(Arc::new)
++    })();
++    let m = match m {
++        Ok(m) => Some(m),
++        Err(e) => {
++            log::warn!("beauty: the face parser at {} is not usable ({e})", path.display());
++            None
++        }
++    };
++    *loaded = Some((path, stamp, m.clone()));
++    m
++}
++
 +/// The face boxes on `id` (fractions of the uncropped, oriented photo) and their meshes, or none.
 +/// Detection uses the photo's develop orientation only (no crop/flip/warp/toning), so the fractions
 +/// match `Frame`'s oriented-norm space that the loupe overlay and beauty stage map through.
 +fn detect(s: &mut crate::Session, id: PhotoId) -> Found {
-+    let none = Found { faces: Arc::new(Vec::new()), meshes: None };
++    let none = Found { faces: Arc::new(Vec::new()), meshes: None, parses: None };
 +    let detector = match super::face_detect::detector(s) {
 +        Ok(d) => d,
 +        Err(_) => {
@@ -1062,7 +1234,39 @@ index 000000000..411435d05
 +                log::info!("beauty: face mesh on {} of {} face(s)", all.iter().filter(|m| !m.is_empty()).count(), all.len());
 +                Arc::new(all)
 +            });
-+            Found { faces: Arc::new(boxes), meshes }
++            let parses = parser(s).filter(|_| !boxes.is_empty()).map(|p| {
++                let pic = lightcraft_faces::align::Rgb { data: &rgb, width: img.width, height: img.height };
++                let (w, h) = (img.width as f32, img.height as f32);
++                let all: Vec<Option<lightcraft_develop::FaceParse>> = faces
++                    .iter()
++                    .map(|f| {
++                        let roi = lightcraft_faces::parse::Parser::roi(f, img.width, img.height)?;
++                        match p.parse(&pic, roi) {
++                            Ok(r) => {
++                                let at = |u: f32, v: f32| {
++                                    let (x, y) = r.roi.to_photo(u, v);
++                                    [x / w, y / h]
++                                };
++                                let (o, a, b) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0));
++                                Some(lightcraft_develop::FaceParse {
++                                    origin: o,
++                                    ux: [a[0] - o[0], a[1] - o[1]],
++                                    uy: [b[0] - o[0], b[1] - o[1]],
++                                    side: lightcraft_faces::parse::MAP,
++                                    skin: r.skin,
++                                })
++                            }
++                            Err(e) => {
++                                log::warn!("beauty: face parsing failed on photo {} ({e})", id.0);
++                                None
++                            }
++                        }
++                    })
++                    .collect();
++                log::info!("beauty: face parsing on {} of {} face(s)", all.iter().filter(|p| p.is_some()).count(), all.len());
++                Arc::new(all)
++            });
++            Found { faces: Arc::new(boxes), meshes, parses }
 +        }
 +        Err(e) => {
 +            log::warn!("beauty: face detection failed on photo {} ({e}): skin-tone mask on the whole photo", id.0);
@@ -1151,7 +1355,7 @@ index 000000000..411435d05
 +    let mut photos = Vec::new();
 +    for id in ids {
 +        let Some(f) = found(s, id) else { continue };
-+        photos.push(serde_json::json!({"id": id.0, "faces": *f.faces, "meshes": f.meshes.as_deref(), "meshInstalled": mesher(s).is_some()}));
++        photos.push(serde_json::json!({"id": id.0, "faces": *f.faces, "meshes": f.meshes.as_deref(), "meshInstalled": mesher(s).is_some(), "parsed": f.parses.as_deref().map(|p| p.iter().filter(|x| x.is_some()).count()), "parserInstalled": parser(s).is_some()}));
 +    }
 +    Ok(serde_json::json!({"photos": photos}))
 +}
@@ -1222,7 +1426,7 @@ index 000000000..411435d05
 +    // 手動校正: the photo's own pose correction, the same transform the render and overlay use
 +    let pose = s.develop_of(id).map(|d| d.beauty.clone()).unwrap_or_default();
 +    if let Some(meshes) = f.meshes.as_ref() {
-+        for (face, m) in meshes.iter().enumerate().filter(|(_, m)| m.len() == lightcraft_faces::mesh::POINTS) {
++        for (face, m) in meshes.iter().enumerate().filter(|(_, m)| lightcraft_faces::mesh::is_mesh_len(m.len())) {
 +            let px = pose.aligned_mesh(m, face, |x, y| [x as f32 * w as f32, y as f32 * h as f32]);
 +            for &(a, b) in lightcraft_faces::mesh::edges::EDGES {
 +                let Some(pa) = px.get(usize::from(a)) else { continue };
@@ -1251,7 +1455,8 @@ index 000000000..411435d05
 +    }))
 +}
 +pub fn specs() -> Vec<super::CommandSpec> {
-+    vec![super::cmd!(
++    let mut v = style_specs();
++    v.extend(vec![super::cmd!(
 +        query "beauty.meshDump",
 +        "Dump Face Mesh Overlay",
 +        [],
@@ -1287,10 +1492,177 @@ index 000000000..411435d05
 +            super::has_beauty_clipboard,
 +            beauty_paste
 +        ),
++    ]);
++    v
++}
++
++// ---- 一鍵風格 / 我的風格: built-in looks and the user's own saved looks ----
++
++/// The sliders a style sets (skin, details, face shape; never makeup colours or face data).
++pub(crate) const STYLE_KEYS: [&str; 20] = [
++    "smooth", "whiten", "dark_circles", "nasolabial", "shine", "eye_white", "slim", "cheek", "jaw", "chin", "nose_width", "mouth_size", "eyes",
++    "teeth", "eye_bags", "aegyo", "pores", "redness", "contour", "catchlight",
++];
++
++/// The built-in styles: id, label, values in [`STYLE_KEYS`] order.
++pub(crate) const BUILTIN_STYLES: [(&str, &str, [f64; 20]); 4] = [
++    ("natural", "Natural look", [45.0, 35.0, 40.0, 30.0, 30.0, 20.0, 20.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 15.0, 20.0, 0.0, 15.0, 20.0, 0.0, 0.0]),
++    ("korean", "Korean look", [60.0, 55.0, 55.0, 45.0, 50.0, 35.0, 25.0, 15.0, 45.0, 15.0, 20.0, 0.0, 20.0, 25.0, 35.0, 25.0, 30.0, 35.0, 20.0, 20.0]),
++    ("glam", "Glam look", [80.0, 75.0, 70.0, 60.0, 60.0, 50.0, 30.0, 40.0, 70.0, 30.0, 40.0, -10.0, 40.0, 35.0, 50.0, 40.0, 45.0, 45.0, 35.0, 35.0]),
++    ("reset", "Reset look", [0.0; 20]),
++];
++
++fn styles_path() -> Option<std::path::PathBuf> {
++    crate::config::config_dir().map(|d| d.join("beauty-styles.json"))
++}
++
++/// The saved styles, in order: `[{name, beauty: {...}}]`.
++fn load_styles() -> Vec<serde_json::Value> {
++    styles_path()
++        .and_then(|p| std::fs::read(p).ok())
++        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
++        .and_then(|v| v.as_array().cloned())
++        .unwrap_or_default()
++        .into_iter()
++        .filter(|v| v.get("name").and_then(serde_json::Value::as_str).is_some() && v.get("beauty").is_some_and(serde_json::Value::is_object))
++        .collect()
++}
++
++fn save_styles(list: &[serde_json::Value]) -> Result<(), String> {
++    let path = styles_path().ok_or("no settings folder")?;
++    if let Some(parent) = path.parent() {
++        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
++    }
++    let bytes = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
++    std::fs::write(&path, bytes).map_err(|e| e.to_string())
++}
++
++/// The names of the saved styles (for the Beauty panel).
++pub fn style_names() -> Vec<String> {
++    load_styles().iter().filter_map(|v| v.get("name").and_then(serde_json::Value::as_str).map(str::to_string)).collect()
++}
++
++/// A photo's look as a style: every slider value, without photo-specific data.
++fn look_of(d: &DevelopSettings) -> serde_json::Value {
++    let mut v = d.beauty.clipboard_json();
++    if let serde_json::Value::Object(m) = &mut v {
++        m.retain(|k, _| !k.starts_with("mesh_") && k != "mask" && k != "protect" && k != "faces" && k != "mesh");
++    }
++    v
++}
++
++fn style_list(_s: &mut crate::Session, _p: &serde_json::Value) -> crate::Result<serde_json::Value> {
++    Ok(serde_json::json!({
++        "builtin": BUILTIN_STYLES.iter().map(|(id, label, _)| serde_json::json!({"id": id, "label": label})).collect::<Vec<_>>(),
++        "custom": style_names(),
++    }))
++}
++
++fn style_save(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_json::Value> {
++    const C: &str = "beauty.styleSave";
++    let name = p.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| super::bad(C, "a `name` is needed"))?;
++    let id = s.selection.active.ok_or_else(|| super::bad(C, "no active photo"))?;
++    let d = s.develop_of(id).unwrap_or_default();
++    let mut list = load_styles();
++    let entry = serde_json::json!({"name": name, "beauty": look_of(&d)});
++    let index = match list.iter().position(|v| v.get("name").and_then(serde_json::Value::as_str) == Some(name)) {
++        Some(i) => {
++            list[i] = entry;
++            i
++        }
++        None => {
++            list.push(entry);
++            list.len() - 1
++        }
++    };
++    save_styles(&list).map_err(|e| super::bad(C, &e))?;
++    Ok(serde_json::json!({"name": name, "index": index}))
++}
++
++fn style_delete(_s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_json::Value> {
++    const C: &str = "beauty.styleDelete";
++    let name = p.get("name").and_then(serde_json::Value::as_str).ok_or_else(|| super::bad(C, "a `name` is needed"))?;
++    let mut list = load_styles();
++    let before = list.len();
++    list.retain(|v| v.get("name").and_then(serde_json::Value::as_str) != Some(name));
++    if list.len() == before {
++        return Err(super::bad(C, &format!("no style named {name:?}")));
++    }
++    save_styles(&list).map_err(|e| super::bad(C, &e))?;
++    Ok(serde_json::json!({"deleted": name}))
++}
++
++fn style_apply(s: &mut crate::Session, p: &serde_json::Value) -> crate::Result<serde_json::Value> {
++    const C: &str = "beauty.styleApply";
++    let beauty = if let Some(id) = p.get("builtin").and_then(serde_json::Value::as_str) {
++        let (_, _, values) = BUILTIN_STYLES.iter().find(|(b, _, _)| *b == id).ok_or_else(|| super::bad(C, &format!("no built-in style {id:?}")))?;
++        serde_json::Value::Object(STYLE_KEYS.iter().zip(values).map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect())
++    } else {
++        let list = load_styles();
++        let found = match (p.get("name").and_then(serde_json::Value::as_str), p.get("index").and_then(serde_json::Value::as_u64)) {
++            (Some(n), _) => list.iter().find(|v| v.get("name").and_then(serde_json::Value::as_str) == Some(n)),
++            (None, Some(i)) => list.get(i as usize),
++            _ => return Err(super::bad(C, "give `builtin`, `name` or `index`")),
++        };
++        found.and_then(|v| v.get("beauty").cloned()).ok_or_else(|| super::bad(C, "no such style"))?
++    };
++    let partial = serde_json::json!({"beauty": beauty});
++    let ids = s.targets(p)?;
++    let ops = ids
++        .iter()
++        .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
++        .filter_map(|(id, d)| {
++            let next = lightcraft_develop::apply_beauty(&d, &partial);
++            s.develop_op(id, next, "Beauty Style")
++        })
++        .collect::<Vec<_>>();
++    let n = ops.len();
++    s.commit("Beauty Style", crate::Op::Batch { ops })?;
++    Ok(serde_json::json!({"changed": n}))
++}
++
++pub fn style_specs() -> Vec<super::CommandSpec> {
++    vec![
++        super::cmd!(
++            read "beauty.styles",
++            "Beauty Styles",
++            [],
++            None,
++            "{} → {builtin: [{id, label}], custom: [name]} the built-in looks (natural, korean, glam, reset) and the saved ones",
++            super::always,
++            style_list
++        ),
++        super::cmd!(
++            "beauty.styleApply",
++            "Apply Beauty Style",
++            [],
++            None,
++            "{builtin?: \"natural\"|\"korean\"|\"glam\"|\"reset\", name?, index?, ids?} set the skin, detail and face-shape sliders of a built-in or saved style on the selected photos",
++            super::has_selection,
++            style_apply
++        ),
++        super::cmd!(
++            query "beauty.styleSave",
++            "Save Beauty Style",
++            [],
++            None,
++            "{name} save the active photo's beauty sliders as a style of your own (an existing name is replaced)",
++            super::has_active,
++            style_save
++        ),
++        super::cmd!(
++            query "beauty.styleDelete",
++            "Delete Beauty Style",
++            [],
++            None,
++            "{name} delete a saved style",
++            super::always,
++            style_delete
++        ),
 +    ]
 +}
 diff --git a/crates/engine/src/cmd/face_models.rs b/crates/engine/src/cmd/face_models.rs
-index dc7bbe0ee..8d7470f5b 100644
+index dc7bbe0ee..4ac998322 100644
 --- a/crates/engine/src/cmd/face_models.rs
 +++ b/crates/engine/src/cmd/face_models.rs
 @@ -264,8 +264,8 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
@@ -1312,7 +1684,7 @@ index dc7bbe0ee..8d7470f5b 100644
 +        let bytes = read_capped(path, 16 << 20).ok_or("the face mesh cannot be read within its 16 MiB limit")?;
 +        let mesher = lightcraft_faces::mesh::Mesher::new(&bytes)?;
 +        if Some(mesher.input_side()) != usize::try_from(m.input.width).ok()
-+            || !matches!(m.output, manifest::OutputSpec::Landmarks { points } if points as usize == lightcraft_faces::mesh::POINTS)
++            || !matches!(m.output, manifest::OutputSpec::Landmarks { points } if points as usize == mesher.points())
 +        {
 +            return Err("unsupported face mesh input or output".into());
 +        }
@@ -1336,7 +1708,7 @@ index 43e521be2..21f2cc68c 100644
          }),
          cmd!(read "photo.allMetadata", "All Metadata", [], None, "{id?} → {exif: [{group, tag, name, value}], xmp: [{name, value}]} — every EXIF / TIFF / GPS tag of the file and its XMP properties", always, |s, p| {
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 4d155a0a3..51cab4394 100644
+index 4d155a0a3..f5c067e2d 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
 @@ -5,7 +5,7 @@
@@ -1348,16 +1720,18 @@ index 4d155a0a3..51cab4394 100644
  //! of decoded source proxies. Rendering is done by [`RenderJob`]s that are `Send` so frontends can
  //! run them off the UI thread.
  #![forbid(unsafe_code)]
-@@ -38,6 +38,8 @@ pub mod display;
+@@ -38,6 +38,10 @@ pub mod display;
  pub mod doc_path;
  mod errors;
  pub mod export;
 +#[cfg(windows)]
 +pub mod reflection;
++#[cfg_attr(not(windows), allow(dead_code))]
++mod reflection_upsample;
  pub mod face_download;
  pub mod face_tiles;
  #[cfg(not(target_arch = "wasm32"))]
-@@ -386,6 +388,8 @@ pub struct Session {
+@@ -386,6 +390,8 @@ pub struct Session {
      pub(crate) focus_scan: focus_scan::FocusScan,
      /// Copied develop settings (partial JSON) for Paste.
      pub clipboard: Option<Value>,
@@ -1366,7 +1740,7 @@ index 4d155a0a3..51cab4394 100644
      /// The folder on disk the [`LibrarySource::Folder`] view browses.
      pub browse: Option<Browse>,
      /// The folder the [`LibrarySource::LibraryFolder`] view shows: the library's photos imported
-@@ -633,6 +637,7 @@ impl Session {
+@@ -633,6 +639,7 @@ impl Session {
              #[cfg(not(target_arch = "wasm32"))]
              focus_scan: Default::default(),
              clipboard: None,
@@ -1374,7 +1748,7 @@ index 4d155a0a3..51cab4394 100644
              meta_clipboard: None,
              browse: None,
              library_folder: None,
-@@ -2008,6 +2013,19 @@ impl Session {
+@@ -2008,6 +2015,24 @@ impl Session {
      /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].
      /// An `ids` or `id` that is there but isn't photo ids is an error, never the selection or part of the list
      /// (issue #1506): a mistyped target mustn't turn a command meant for one photo into one for every selected photo.
@@ -1382,6 +1756,11 @@ index 4d155a0a3..51cab4394 100644
 +    /// Whether beauty look params are on the clipboard (session or the app-data file).
 +    pub fn has_beauty_clip(&self) -> bool {
 +        self.beauty_clipboard.is_some() || crate::cmd::beauty_faces::load_beauty_clip().is_some()
++    }
++
++    /// The names of the user's saved beauty styles (我的風格).
++    pub fn beauty_style_names(&self) -> Vec<String> {
++        crate::cmd::beauty_faces::style_names()
 +    }
 +
 +    /// Load a persisted beauty clipboard into the session if the in-memory one is empty.
@@ -1538,10 +1917,10 @@ index c5b598c19..1b7ab6d21 100644
          let p = self.catalog.photo(id)?;
 diff --git a/crates/engine/src/reflection.rs b/crates/engine/src/reflection.rs
 new file mode 100644
-index 000000000..2f5670fcc
+index 000000000..62fccd10e
 --- /dev/null
 +++ b/crates/engine/src/reflection.rs
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,232 @@
 +use std::io::Write;
 +use std::os::windows::process::CommandExt;
 +use std::path::PathBuf;
@@ -1556,7 +1935,6 @@ index 000000000..2f5670fcc
 +use lightcraft_raster::{Histogram, Image, Rgba8};
 +
 +type Correction = Image<[f32; 3]>;
-+static CACHE: Mutex<Option<(Hash128, Arc<Correction>)>> = Mutex::new(None);
 +
 +fn runtime() -> Result<PathBuf, String> {
 +    let dir = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("reflection-v3");
@@ -1598,42 +1976,94 @@ index 000000000..2f5670fcc
 +    Ok(output.stdout)
 +}
 +
-+fn correction(rendered: &Rendered, space: OutputSpace, edit: &ReflectionRemoval) -> Result<Arc<Correction>, String> {
-+    let sample = model_sample(&rendered.image);
++/// The model's input and its correction (linear sRGB delta), both the size the model ran at.
++type Pass = (Correction, Correction);
++static CACHE: Mutex<Option<(Hash128, Arc<Pass>)>> = Mutex::new(None);
++
++/// One run of the model on the picture shrunk to `long` px on its long side (mirrored with `mirror`).
++fn run_pass(image: &Rgba8, space: OutputSpace, edit: &ReflectionRemoval, long: f64, mirror: bool) -> Result<Pass, String> {
++    let sample = model_sample(image, long);
 +    let to_srgb = space.rgb_space().to_space(&SRGB);
 +    let srgb = OutputSpace::Srgb.trc();
 +    let trc = space.trc();
-+    let pixels: Vec<[u8; 3]> = sample.data.into_iter().map(|p| {
++    let shown = if mirror { crate::reflection_upsample::mirrored(&sample) } else { sample.clone() };
++    let pixels: Vec<[u8; 3]> = shown.data.iter().map(|p| {
 +        to_srgb.apply_f32(p.map(|v| trc.decode(v))).map(|v| (srgb.encode(v) * 255.0).round() as u8)
 +    }).collect();
-+    let mask = serde_json::to_string(&edit.strokes).map_err(|e| e.to_string())?;
++    let strokes: Vec<lightcraft_develop::ReflectionStroke> = if mirror {
++        edit.strokes.iter().map(|s| lightcraft_develop::ReflectionStroke { radius: s.radius, points: s.points.iter().map(|p| [1.0 - p[0], p[1]]).collect() }).collect()
++    } else {
++        edit.strokes.clone()
++    };
++    let mask = serde_json::to_string(&strokes).map_err(|e| e.to_string())?;
 +    if mask.len() >= (16 << 20) - 1 {
 +        return Err("The reflection mask is too large.".into());
 +    }
-+    let key = Hasher128::new().u64(sample.width as u64).u64(sample.height as u64)
-+        .update(pixels.as_flattened()).str(&mask)
-+        .u64(u64::from(edit.strength)).u64(u64::from(edit.ratio)).u64(u64::from(edit.fill)).finish();
-+    // Serialize the local model so concurrent thumbnails and exports cannot start several copies.
-+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-+    if let Some((_, correction)) = cache.as_ref().filter(|(cached, _)| *cached == key) {
-+        return Ok(correction.clone());
-+    }
-+    let input = EncodeImage::new(sample.width as u32, sample.height as u32, 3, Samples::U8(pixels.as_flattened()));
++    let input = EncodeImage::new(shown.width as u32, shown.height as u32, 3, Samples::U8(pixels.as_flattened()));
 +    let png = encode_png(&input, &EncodeMeta::default()).map_err(|e| e.to_string())?;
 +    let result = decode(&infer(&png, &mask, edit)?, DecodeOptions::default()).map_err(|e| e.to_string())?.to_srgb8();
-+    if (result.width, result.height) != (sample.width, sample.height) {
++    if (result.width, result.height) != (shown.width, shown.height) {
 +        return Err("Unexpected dimensions from the reflection model.".into());
 +    }
 +    let data = result.data.iter().zip(pixels).map(|(corrected, original)| {
 +        std::array::from_fn(|c| srgb.decode(f32::from(corrected[c]) / 255.0) - srgb.decode(f32::from(original[c]) / 255.0))
 +    }).collect();
-+    let correction = Arc::new(Image { width: result.width, height: result.height, data });
-+    *cache = Some((key, correction.clone()));
-+    Ok(correction)
++    let corr = Image { width: result.width, height: result.height, data };
++    Ok((sample, if mirror { crate::reflection_upsample::mirrored(&corr) } else { corr }))
 +}
 +
-+fn model_sample(image: &Rgba8) -> Correction {
-+    let scale = (960.0 / image.width.max(image.height).max(1) as f64).min(1.0);
++/// One size, averaged with a mirrored run for the best quality.
++fn run_size(image: &Rgba8, space: OutputSpace, edit: &ReflectionRemoval, long: f64) -> Result<Pass, String> {
++    let (sample, corr) = run_pass(image, space, edit, long, false)?;
++    if edit.quality < 2 {
++        return Ok((sample, corr));
++    }
++    match run_pass(image, space, edit, long, true) {
++        Ok((_, m)) => Ok((sample, crate::reflection_upsample::mean(&corr, &m))),
++        Err(e) => {
++            log::warn!("reflection: the mirrored pass failed ({e}); using one pass");
++            Ok((sample, corr))
++        }
++    }
++}
++
++fn correction(rendered: &Rendered, space: OutputSpace, edit: &ReflectionRemoval) -> Result<Arc<Pass>, String> {
++    let image = &rendered.image;
++    // the picture itself (a 960-px digest of it) and every setting decide the result
++    let digest = model_sample(image, 960.0);
++    let mask = serde_json::to_string(&edit.strokes).map_err(|e| e.to_string())?;
++    let mut hs = Hasher128::new();
++    hs.u64(image.width as u64).u64(image.height as u64).u64(digest.width as u64).u64(digest.height as u64);
++    for p in &digest.data {
++        for v in p {
++            hs.u64(u64::from(v.to_bits()));
++        }
++    }
++    let key = hs.str(&mask).u64(u64::from(edit.strength)).u64(u64::from(edit.ratio)).u64(u64::from(edit.fill)).u64(u64::from(edit.quality.min(2))).finish();
++    // Serialize the local model so concurrent thumbnails and exports cannot start several copies.
++    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((_, pass)) = cache.as_ref().filter(|(cached, _)| *cached == key) {
++        return Ok(pass.clone());
++    }
++    let lo = run_size(image, space, edit, 960.0)?;
++    let pass = if edit.quality >= 1 && image.width.max(image.height) > 1100 {
++        match run_size(image, space, edit, 1536.0) {
++            Ok((hi_sample, hi)) => (hi_sample, crate::reflection_upsample::combine(&lo.1, &hi)),
++            Err(e) => {
++                log::warn!("reflection: the high-quality pass failed ({e}); using the standard one");
++                lo
++            }
++        }
++    } else {
++        lo
++    };
++    let pass = Arc::new(pass);
++    *cache = Some((key, pass.clone()));
++    Ok(pass)
++}
++
++fn model_sample(image: &Rgba8, long: f64) -> Correction {
++    let scale = (long / image.width.max(image.height).max(1) as f64).min(1.0);
 +    let width = (image.width as f64 * scale).round().max(1.0) as usize;
 +    let height = (image.height as f64 * scale).round().max(1.0) as usize;
 +    let mut sample = Image::new(width, height);
@@ -1661,31 +2091,36 @@ index 000000000..2f5670fcc
 +    sample
 +}
 +
++
 +pub(crate) fn correct(rendered: &mut Rendered, space: OutputSpace, edit: &ReflectionRemoval) -> Result<(), String> {
-+    let correction = correction(rendered, space, edit)?;
++    let pass = correction(rendered, space, edit)?;
++    let (guide, correction) = (&pass.0, &pass.1);
 +    let to_output = SRGB.to_space(&space.rgb_space());
 +    let trc = space.trc();
-+    let image = &mut rendered.image;
-+    let (width, height) = (image.width, image.height);
++    let width = rendered.image.width;
++    let height = rendered.image.height;
 +    let scale_x = correction.width as f32 / width as f32;
 +    let scale_y = correction.height as f32 / height as f32;
-+    let delta = |x: usize, y: usize| to_output.apply_f32(
-+        correction.sample_bilinear((x as f32 + 0.5) * scale_x, (y as f32 + 0.5) * scale_y),
-+    );
-+    lightcraft_raster::par_rows(&mut image.data, width, |y, row| {
-+        for (x, p) in row.iter_mut().enumerate() {
-+            let d = delta(x, y);
-+            for c in 0..3 {
-+                p[c] = (trc.encode(trc.decode(f32::from(p[c]) / 255.0) + d[c]) * 255.0).round() as u8;
-+            }
-+        }
-+    });
++    // full resolution: the correction refitted against the photo's own brightness (edges stay sharp); the plain
++    // bilinear stretch only if that fit is impossible
++    let guided = crate::reflection_upsample::Guided::fit(guide, correction);
++    let delta = |x: usize, y: usize, p: [u8; 4]| {
++        let (sx, sy) = ((x as f32 + 0.5) * scale_x, (y as f32 + 0.5) * scale_y);
++        let d = match &guided {
++            Some(g) => g.at(sx, sy, crate::reflection_upsample::luma([0, 1, 2].map(|c| f32::from(p[c]) / 255.0))),
++            None => correction.sample_bilinear(sx, sy),
++        };
++        to_output.apply_f32(d)
++    };
++    // the deep samples first: they read the 8-bit picture before it is corrected
 +    if let Some(deep) = &mut rendered.deep {
++        let image = &rendered.image;
++        let px = |x: usize, y: usize| image.data.get(y * width + x).copied().unwrap_or([0; 4]);
 +        match &mut deep.samples {
 +            DeepSamples::U16(samples) => {
 +                lightcraft_raster::par_rows(samples.as_chunks_mut::<3>().0, width, |y, row| {
 +                    for (x, p) in row.iter_mut().enumerate() {
-+                        let d = delta(x, y);
++                        let d = delta(x, y, px(x, y));
 +                        for c in 0..3 {
 +                            p[c] = (trc.encode(trc.decode(f32::from(p[c]) / 65535.0) + d[c]) * 65535.0).round() as u16;
 +                        }
@@ -1695,7 +2130,7 @@ index 000000000..2f5670fcc
 +            DeepSamples::F32(samples) => {
 +                lightcraft_raster::par_rows(samples.as_chunks_mut::<3>().0, width, |y, row| {
 +                    for (x, p) in row.iter_mut().enumerate() {
-+                        let d = delta(x, y);
++                        let d = delta(x, y, px(x, y));
 +                        for c in 0..3 {
 +                            p[c] = (p[c] + d[c]).max(0.0);
 +                        }
@@ -1704,10 +2139,267 @@ index 000000000..2f5670fcc
 +            }
 +        }
 +    }
++    let image = &mut rendered.image;
++    lightcraft_raster::par_rows(&mut image.data, width, |y, row| {
++        for (x, p) in row.iter_mut().enumerate() {
++            let d = delta(x, y, *p);
++            for c in 0..3 {
++                p[c] = (trc.encode(trc.decode(f32::from(p[c]) / 255.0) + d[c]) * 255.0).round() as u8;
++            }
++        }
++    });
 +    if rendered.histogram.hdr.is_none() {
 +        rendered.histogram = Histogram::of_srgb8(image);
 +    }
 +    Ok(())
++}
+diff --git a/crates/engine/src/reflection_upsample.rs b/crates/engine/src/reflection_upsample.rs
+new file mode 100644
+index 000000000..944665452
+--- /dev/null
++++ b/crates/engine/src/reflection_upsample.rs
+@@ -0,0 +1,242 @@
++//! Full-resolution reflection correction (the `beauty` branch). The reflection model runs on a small copy of the
++//! photo (≤960 px); its correction used to be stretched back up bilinearly, which blurs it across window frames
++//! and other sharp edges, leaving halos and soft remnants at full size. Here the correction is fitted, in small
++//! windows of the small copy, as a linear function of the photo's own brightness (a guided filter), and that
++//! function is applied to the full-size pixels: the correction follows every edge of the full-size photo.
++
++use lightcraft_raster::Image;
++
++/// The window radius (small-copy pixels) and regulariser (encoded brightness²) of the fit.
++const RADIUS: usize = 2;
++const EPS: f32 = 4e-4;
++
++/// The fitted correction: per small-copy pixel and channel, `correction ≈ a · brightness + b`.
++pub(crate) struct Guided {
++    width: usize,
++    height: usize,
++    a: Vec<[f32; 3]>,
++    b: Vec<[f32; 3]>,
++}
++
++/// The encoded (gamma) brightness the fit is made against.
++pub(crate) fn luma(p: [f32; 3]) -> f32 {
++    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
++}
++
++/// Box mean of radius `r` (edges: the window shrinks), separable, on `n` channels.
++fn box_mean<const N: usize>(src: &[[f32; N]], w: usize, h: usize, r: usize) -> Vec<[f32; N]> {
++    let mut tmp = vec![[0.0f32; N]; w * h];
++    for y in 0..h {
++        let row = &src[y * w..(y + 1) * w];
++        let mut acc = [0.0f32; N];
++        let (mut lo, mut hi) = (0usize, 0usize); // window [lo, hi)
++        for x in 0..w {
++            let (want_lo, want_hi) = (x.saturating_sub(r), (x + r + 1).min(w));
++            while hi < want_hi {
++                for c in 0..N {
++                    acc[c] += row[hi][c];
++                }
++                hi += 1;
++            }
++            while lo < want_lo {
++                for c in 0..N {
++                    acc[c] -= row[lo][c];
++                }
++                lo += 1;
++            }
++            let n = (hi - lo) as f32;
++            tmp[y * w + x] = acc.map(|v| v / n);
++        }
++    }
++    let mut out = vec![[0.0f32; N]; w * h];
++    for x in 0..w {
++        let mut acc = [0.0f32; N];
++        let (mut lo, mut hi) = (0usize, 0usize);
++        for y in 0..h {
++            let (want_lo, want_hi) = (y.saturating_sub(r), (y + r + 1).min(h));
++            while hi < want_hi {
++                for c in 0..N {
++                    acc[c] += tmp[hi * w + x][c];
++                }
++                hi += 1;
++            }
++            while lo < want_lo {
++                for c in 0..N {
++                    acc[c] -= tmp[lo * w + x][c];
++                }
++                lo += 1;
++            }
++            let n = (hi - lo) as f32;
++            out[y * w + x] = acc.map(|v| v / n);
++        }
++    }
++    out
++}
++
++impl Guided {
++    /// Fit `correction` (same size as `guide`, the small copy in encoded 0-1 values).
++    pub(crate) fn fit(guide: &Image<[f32; 3]>, correction: &Image<[f32; 3]>) -> Option<Guided> {
++        let (w, h) = (guide.width, guide.height);
++        if w == 0 || h == 0 || (correction.width, correction.height) != (w, h) || guide.data.len() != w * h || correction.data.len() != w * h {
++            return None;
++        }
++        // per pixel: I, I², p (3), I·p (3)
++        let src: Vec<[f32; 8]> = guide
++            .data
++            .iter()
++            .zip(&correction.data)
++            .map(|(g, p)| {
++                let i = luma(*g);
++                [i, i * i, p[0], p[1], p[2], i * p[0], i * p[1], i * p[2]]
++            })
++            .collect();
++        let m = box_mean(&src, w, h, RADIUS);
++        let mut ab: Vec<[f32; 6]> = Vec::with_capacity(w * h);
++        for v in &m {
++            let var = (v[1] - v[0] * v[0]).max(0.0);
++            let mut o = [0.0f32; 6];
++            for c in 0..3 {
++                let cov = v[5 + c] - v[0] * v[2 + c];
++                let a = cov / (var + EPS);
++                o[c] = a;
++                o[3 + c] = v[2 + c] - a * v[0];
++            }
++            ab.push(o);
++        }
++        let ab = box_mean(&ab, w, h, RADIUS);
++        if ab.iter().flatten().any(|v| !v.is_finite()) {
++            return None;
++        }
++        Some(Guided { width: w, height: h, a: ab.iter().map(|v| [v[0], v[1], v[2]]).collect(), b: ab.iter().map(|v| [v[3], v[4], v[5]]).collect() })
++    }
++
++    /// The correction at small-copy position `(x, y)` (pixels, centres at +0.5) for a full-size pixel of encoded
++    /// brightness `luma`.
++    pub(crate) fn at(&self, x: f32, y: f32, luma: f32) -> [f32; 3] {
++        let fx = (x - 0.5).clamp(0.0, (self.width - 1) as f32);
++        let fy = (y - 0.5).clamp(0.0, (self.height - 1) as f32);
++        let (x0, y0) = (fx as usize, fy as usize);
++        let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
++        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
++        let mix = |v: &[[f32; 3]], c: usize| {
++            let p = |x: usize, y: usize| v[y * self.width + x][c];
++            (p(x0, y0) * (1.0 - tx) + p(x1, y0) * tx) * (1.0 - ty) + (p(x0, y1) * (1.0 - tx) + p(x1, y1) * tx) * ty
++        };
++        std::array::from_fn(|c| mix(&self.a, c) * luma + mix(&self.b, c))
++    }
++}
++
++/// The picture mirrored left to right.
++pub(crate) fn mirrored(img: &Image<[f32; 3]>) -> Image<[f32; 3]> {
++    let w = img.width;
++    Image { width: w, height: img.height, data: (0..img.data.len()).map(|i| img.data[(i / w) * w + (w - 1 - i % w)]).collect() }
++}
++
++/// The mean of two pictures of the same size.
++pub(crate) fn mean(a: &Image<[f32; 3]>, b: &Image<[f32; 3]>) -> Image<[f32; 3]> {
++    Image { width: a.width, height: a.height, data: a.data.iter().zip(&b.data).map(|(p, q)| std::array::from_fn(|c| (p[c] + q[c]) * 0.5)).collect() }
++}
++
++/// Area-average `img` down to `w`×`h`.
++pub(crate) fn shrink(img: &Image<[f32; 3]>, w: usize, h: usize) -> Image<[f32; 3]> {
++    let mut out = Image::new(w.max(1), h.max(1));
++    let (sw, sh) = (img.width, img.height);
++    for y in 0..out.height {
++        let (t, b) = (y * sh / out.height, ((y + 1) * sh / out.height).max(y * sh / out.height + 1).min(sh));
++        for x in 0..out.width {
++            let (l, r) = (x * sw / out.width, ((x + 1) * sw / out.width).max(x * sw / out.width + 1).min(sw));
++            let mut s = [0.0f32; 3];
++            for yy in t..b {
++                for p in &img.data[yy * sw + l..yy * sw + r] {
++                    for c in 0..3 {
++                        s[c] += p[c];
++                    }
++                }
++            }
++            let n = ((b - t) * (r - l)).max(1) as f32;
++            out.data[y * out.width + x] = s.map(|v| v / n);
++        }
++    }
++    out
++}
++
++/// Two passes of the model, at a small and a larger size: the larger one's fine detail on the smaller one's broad
++/// correction (the small pass sees the whole window at once, so it judges what is a reflection more reliably).
++/// Returns a correction the size of `hi`.
++pub(crate) fn combine(lo: &Image<[f32; 3]>, hi: &Image<[f32; 3]>) -> Image<[f32; 3]> {
++    let hi_lo = shrink(hi, lo.width, lo.height);
++    let (sx, sy) = (lo.width as f32 / hi.width as f32, lo.height as f32 / hi.height as f32);
++    let mut out = Image::new(hi.width, hi.height);
++    for y in 0..hi.height {
++        for x in 0..hi.width {
++            let (fx, fy) = ((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy);
++            let a = lo.sample_bilinear(fx, fy);
++            let b = hi_lo.sample_bilinear(fx, fy);
++            let h = hi.data[y * hi.width + x];
++            out.data[y * hi.width + x] = std::array::from_fn(|c| h[c] - b[c] + a[c]);
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_two_passes_keep_the_small_pass_broad_and_the_large_pass_fine() {
++        // the small pass: a flat correction of -0.1; the large pass: -0.05 plus a fine checker of ±0.02
++        let lo = Image { width: 8, height: 8, data: vec![[-0.1f32; 3]; 64] };
++        let hi = Image { width: 32, height: 32, data: (0..1024).map(|i| [-0.05 + if (i / 32 + i % 32) % 2 == 0 { 0.02 } else { -0.02 }; 3]).collect() };
++        let c = combine(&lo, &hi);
++        let m: f32 = c.data.iter().map(|p| p[0]).sum::<f32>() / 1024.0;
++        assert!((m + 0.1).abs() < 1e-3, "broad level {m}");
++        assert!((c.data[0][0] - c.data[1][0]).abs() > 0.039, "fine detail kept");
++        let f = mirrored(&hi);
++        assert_eq!(f.data[0], hi.data[31]);
++        assert_eq!(mirrored(&f).data, hi.data);
++    }
++
++    /// A full-size picture: a dark window frame (sharp vertical edge) with a faint bright reflection on the glass
++    /// only. Removing it at 1/8 size and bringing the correction back must not smear it onto the frame.
++    #[test]
++    fn the_correction_follows_full_size_edges() {
++        let (fw, fh, k) = (256usize, 64usize, 8usize);
++        let edge = 131usize; // not on a small-copy pixel boundary
++        let clean = |x: usize| if x < edge { 0.15f32 } else { 0.6 };
++        let refl = |x: usize| if x < edge { 0.0f32 } else { 0.08 };
++        let full: Vec<[f32; 3]> = (0..fw * fh).map(|i| [clean(i % fw) + refl(i % fw); 3]).collect();
++        let (w, h) = (fw / k, fh / k);
++        let mut small = Image::new(w, h);
++        let mut corr = Image::new(w, h);
++        for y in 0..h {
++            for x in 0..w {
++                let (mut s, mut c) = (0.0f32, 0.0f32);
++                for dx in 0..k {
++                    s += full[(y * k) * fw + x * k + dx][0];
++                    c += clean(x * k + dx);
++                }
++                small.data[y * w + x] = [s / k as f32; 3];
++                corr.data[y * w + x] = [(c - s) / k as f32; 3];
++            }
++        }
++        let g = Guided::fit(&small, &corr).unwrap_or_else(|| Guided { width: 1, height: 1, a: vec![[0.0; 3]], b: vec![[0.0; 3]] });
++        let bil = |x: f32| {
++            let fx = (x - 0.5).clamp(0.0, (w - 1) as f32);
++            let x0 = fx as usize;
++            let x1 = (x0 + 1).min(w - 1);
++            let t = fx - x0 as f32;
++            corr.data[x0][0] * (1.0 - t) + corr.data[x1][0] * t
++        };
++        let (mut e_guided, mut e_bilinear) = (0.0f32, 0.0f32);
++        for x in 0..fw {
++            let sx = (x as f32 + 0.5) / k as f32;
++            let p = full[(fh / 2) * fw + x][0];
++            let want = clean(x);
++            e_guided = e_guided.max((p + g.at(sx, 4.0, luma([p; 3]))[0] - want).abs());
++            e_bilinear = e_bilinear.max((p + bil(sx) - want).abs());
++        }
++        assert!(e_guided < 0.02, "guided error {e_guided}");
++        assert!(e_bilinear > 0.03, "bilinear error {e_bilinear}");
++    }
 +}
 diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
 index 5c56c66a9..e8302151d 100644
@@ -2192,20 +2884,23 @@ index 000000000..86da51141
 +    Ok(())
 +}
 diff --git a/crates/faces/src/known.rs b/crates/faces/src/known.rs
-index f1ff541c7..a06595985 100644
+index f1ff541c7..90759887a 100644
 --- a/crates/faces/src/known.rs
 +++ b/crates/faces/src/known.rs
-@@ -12,6 +12,9 @@ pub const DECODERS: &[&str] = &["yunet-v2"];
+@@ -12,6 +12,12 @@ pub const DECODERS: &[&str] = &["yunet-v2"];
  pub const YUNET_ID: &str = "yunet-2023mar";
  pub const YUNET_SHA256: &str = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
  pub const SFACE_SHA256: &str = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 +/// The id of the dense face mesh LightCraft runs for retouching (see [`crate::mesh`]).
 +pub const FACEMESH_ID: &str = "facemesh-468";
 +pub const FACEMESH_SHA256: &str = "3ca77cf59c18e4da0eccb46695bf604683fa564253e3385892981a5c274fb10f";
++/// MediaPipe's Face Landmarker (478 points: the mesh plus both irises); preferred over [FACEMESH_ID] when installed.
++pub const FACEMESH_IRIS_ID: &str = "facemesh-478";
++pub const FACEMESH_IRIS_SHA256: &str = "111795f8703cdeb6d0c68a9f3cc966a0f23f8786bb00f4577a11f461fc4276ac";
  pub const AURAFACE_SHA256: &str = "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60";
  
  fn licence(name: &str, commercial: Commercial, url: &str, notice: &str) -> Licence {
-@@ -95,9 +98,33 @@ pub fn auraface() -> ModelManifest {
+@@ -95,9 +101,57 @@ pub fn auraface() -> ModelManifest {
      }
  }
  
@@ -2233,14 +2928,38 @@ index f1ff541c7..a06595985 100644
 +    }
 +}
 +
++/// MediaPipe Face Landmarker (478 points with the irises), as converted to ONNX by Yakhyokhuja Valikhujaev.
++pub fn facemesh_iris() -> ModelManifest {
++    ModelManifest {
++        id: FACEMESH_IRIS_ID.into(),
++        name: "MediaPipe Face Landmarker (478 points, with irises)".into(),
++        version: "1".into(),
++        role: Role::Landmarks,
++        licence: licence(
++            "Apache-2.0",
++            Commercial::Yes,
++            "https://github.com/yakhyo/mediapipe-face-mesh-onnx",
++            "Apache-2.0: Google's MediaPipe Face Landmarker weights, converted to ONNX by Yakhyokhuja Valikhujaev. A separate opt-in download; more precise than the 468-point mesh and also places the irises (eye whites, catchlights).",
++        ),
++        source: Some("https://github.com/yakhyo/mediapipe-face-mesh-onnx".into()),
++        sha256: Some(FACEMESH_IRIS_SHA256.into()),
++        size_bytes: Some(4_864_717),
++        provenance: "Google MediaPipe; its model card describes a geographically diverse dataset of face images. It places points on a face; it does not identify anyone.".into(),
++        input: InputSpec { width: 256, height: 256, colour: Colour::Rgb, mean: [0.0; 3], std: [255.0; 3], resize: Resize::Stretch },
++        output: OutputSpec::Landmarks { points: 478 },
++        thresholds: Thresholds { score: Some(0.5), ..Thresholds::default() },
++        speed: None,
++    }
++}
++
  /// Every model we know by hash.
  pub fn all() -> Vec<ModelManifest> {
 -    vec![yunet(), sface(), auraface()]
-+    vec![yunet(), sface(), auraface(), facemesh()]
++    vec![yunet(), sface(), auraface(), facemesh(), facemesh_iris()]
  }
  
  /// The known model whose file has this SHA-256 (lowercase hex).
-@@ -130,6 +157,11 @@ const SOURCES: &[(&str, &str, &str)] = &[
+@@ -130,6 +184,16 @@ const SOURCES: &[(&str, &str, &str)] = &[
          "https://github.com/opencv/opencv_zoo/raw/25f423d0e04c31a17254620e58febd7386da523b/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
          "face_recognition_sface_2021dec.onnx",
      ),
@@ -2249,10 +2968,15 @@ index f1ff541c7..a06595985 100644
 +        "https://github.com/yakhyo/mediapipe-face-mesh-onnx/releases/download/weights/face_mesh_Nx3x192x192.onnx",
 +        "face_mesh_Nx3x192x192.onnx",
 +    ),
++    (
++        FACEMESH_IRIS_ID,
++        "https://github.com/yakhyo/mediapipe-face-mesh-onnx/releases/download/weights/face_landmarker_Nx3x256x256.onnx",
++        "face_landmarker_Nx3x256x256.onnx",
++    ),
      ("auraface-v1", "https://huggingface.co/fal/AuraFace-v1/resolve/af6d057c9b0ec4071d4c49c80e3539258798b609/glintr100.onnx", "glintr100.onnx"),
  ];
  
-@@ -203,6 +235,8 @@ mod tests {
+@@ -203,6 +267,8 @@ mod tests {
          }
          assert_eq!(download("yunet-2023mar").map(|d| d.host().to_string()).as_deref(), Some("github.com"));
          assert_eq!(download("sface-2021dec").map(|d| host(&d.url).to_string()).as_deref(), Some("github.com"));
@@ -2262,17 +2986,20 @@ index f1ff541c7..a06595985 100644
          // unknown ids and path tricks have nothing to download
          for id in ["nope", "", "../sface-2021dec", "SFACE-2021DEC"] {
 diff --git a/crates/faces/src/lib.rs b/crates/faces/src/lib.rs
-index 030cda088..d979f871b 100644
+index 030cda088..9131d2a93 100644
 --- a/crates/faces/src/lib.rs
 +++ b/crates/faces/src/lib.rs
-@@ -17,6 +17,7 @@ pub mod hash;
+@@ -17,8 +17,10 @@ pub mod hash;
  pub mod known;
  pub mod manifest;
  pub mod matching;
 +pub mod mesh;
  pub mod net;
  pub mod onnx;
++pub mod parse;
  pub mod runtime;
+ pub mod suggest;
+ pub mod synthetic;
 diff --git a/crates/faces/src/manifest.rs b/crates/faces/src/manifest.rs
 index d3d995012..aaa1cd2ac 100644
 --- a/crates/faces/src/manifest.rs
@@ -2312,10 +3039,10 @@ index d3d995012..aaa1cd2ac 100644
      ratio("thresholds.score", m.thresholds.score, 0.0, 1.0)?;
 diff --git a/crates/faces/src/mesh.rs b/crates/faces/src/mesh.rs
 new file mode 100644
-index 000000000..2e4952b6e
+index 000000000..5bdddfe05
 --- /dev/null
 +++ b/crates/faces/src/mesh.rs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,213 @@
 +//! A dense face mesh (MediaPipe's 468 points) for a face the detector found: a square, level crop around the
 +//! face goes through the landmark network and its points come back in fractions of the photo.
 +
@@ -2328,6 +3055,14 @@ index 000000000..2e4952b6e
 +
 +/// Points in MediaPipe's canonical face mesh.
 +pub const POINTS: usize = 468;
++/// Points from MediaPipe's Face Landmarker: the 468 of the mesh, then five per iris (centre first; 468-472 and
++/// 473-477).
++pub const IRIS_POINTS: usize = 478;
++
++/// Whether `n` points are a full mesh (with or without the irises).
++pub fn is_mesh_len(n: usize) -> bool {
++    n == POINTS || n == IRIS_POINTS
++}
 +/// Lowest face-presence probability whose mesh is used.
 +pub const MIN_SCORE: f32 = 0.5;
 +
@@ -2335,6 +3070,7 @@ index 000000000..2e4952b6e
 +pub struct Mesher {
 +    net: Net,
 +    side: usize,
++    points: usize,
 +}
 +
 +/// The crop a face's mesh is read from: centre and side in pixels, and the eye line's angle.
@@ -2424,17 +3160,24 @@ index 000000000..2e4952b6e
 +            _ => return Err("the model's input is not a square image [N, 3, S, S]".into()),
 +        };
 +        let shapes = net.validate_input(&[1, 3, side, side]).map_err(|e| e.to_string())?;
-+        for (name, count) in [("landmarks", POINTS * 3), ("score", 1)] {
++        let size = |name: &str| -> Result<usize, String> {
 +            let i = outputs.iter().position(|n| n == name).ok_or_else(|| format!("the model has no output `{name}`"))?;
-+            if shapes.get(i).and_then(|s| s.iter().try_fold(1usize, |n, d| n.checked_mul(*d))) != Some(count) {
-+                return Err(format!("the output `{name}` has the wrong shape"));
-+            }
++            shapes.get(i).and_then(|s| s.iter().try_fold(1usize, |n, d| n.checked_mul(*d))).ok_or_else(|| format!("the output `{name}` has the wrong shape"))
++        };
++        let lm = size("landmarks")?;
++        if size("score")? != 1 || lm % 3 != 0 || !is_mesh_len(lm / 3) {
++            return Err("the outputs `landmarks` / `score` have the wrong shape".into());
 +        }
-+        Ok(Mesher { net, side })
++        Ok(Mesher { net, side, points: lm / 3 })
 +    }
 +
 +    pub fn input_side(&self) -> usize {
 +        self.side
++    }
++
++    /// Points per face: [POINTS], or [IRIS_POINTS] for a landmarker that also places the irises.
++    pub fn points(&self) -> usize {
++        self.points
 +    }
 +
 +    /// The network's points and presence probability for the crop `roi` (points in crop fractions).
@@ -2458,8 +3201,8 @@ index 000000000..2e4952b6e
 +        let (Some(lm), Some(score)) = (get("landmarks"), get("score")) else { return Err("the model gave no landmarks".into()) };
 +        let logit = score.first().copied().unwrap_or(f32::NEG_INFINITY);
 +        let p = 1.0 / (1.0 + (-logit).exp());
-+        let pts: Vec<[f32; 2]> = lm.as_chunks::<3>().0.iter().take(POINTS).map(|c| [c[0] / n as f32, c[1] / n as f32]).collect();
-+        if pts.len() != POINTS || pts.iter().flatten().any(|v| !v.is_finite()) {
++        let pts: Vec<[f32; 2]> = lm.as_chunks::<3>().0.iter().take(self.points).map(|c| [c[0] / n as f32, c[1] / n as f32]).collect();
++        if pts.len() != self.points || pts.iter().flatten().any(|v| !v.is_finite()) {
 +            return Err("the model gave unusable landmarks".into());
 +        }
 +        Ok((pts, if p.is_finite() { p } else { 0.0 }))
@@ -2784,6 +3527,186 @@ index 39e585c61..443fe6f10 100644
              "Reshape" => {
                  let Data::I64(dims) = &weight(n, g, 1)?.data else {
                      return shape_err("Reshape datatype");
+diff --git a/crates/faces/src/parse.rs b/crates/faces/src/parse.rs
+new file mode 100644
+index 000000000..fee62aeea
+--- /dev/null
++++ b/crates/faces/src/parse.rs
+@@ -0,0 +1,174 @@
++//! Face parsing (the `beauty` branch): a BiSeNet that labels each pixel of a face crop (skin, nose, neck, hair,
++//! eyes, ...). The beauty stage uses its skin probability so hair, hands, glasses and hats over a face are left
++//! alone. The model is `face-parsing` ResNet-18 by Yakhyokhuja Valikhujaev (MIT, trained on CelebAMask-HQ),
++//! rewritten to the operators [`crate::net`] runs (fixed 512×512 input, logits at 64×64).
++
++use crate::align::Rgb;
++use crate::graph;
++use crate::mesh::Roi;
++use crate::net::{Net, NetError, Tensor};
++use crate::yunet::Face;
++
++/// The model's input side.
++pub const SIDE: usize = 512;
++/// The logits' side (1/8 of the input).
++pub const OUT: usize = 64;
++/// Labels.
++pub const CLASSES: usize = 19;
++/// The side of the skin map kept per face.
++pub const MAP: usize = 128;
++/// The id the model is kept under in the face-models folder.
++pub const ID: &str = "faceparse-r18";
++/// SHA-256 of the rewritten model file.
++pub const SHA256: &str = "90fa236337c282565eca208c8655720227d806f52513dfa483d4c5afde24dc0e";
++/// CelebAMask-HQ labels that are skin: skin, nose, neck.
++const SKIN: [usize; 3] = [1, 10, 14];
++const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
++const STD: [f32; 3] = [0.229, 0.224, 0.225];
++
++/// A loaded face-parsing network.
++pub struct Parser {
++    net: Net,
++}
++
++/// One face's skin probability (0-255) on a [MAP]×[MAP] grid over `roi`.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Parsed {
++    pub roi: Roi,
++    pub skin: Vec<u8>,
++}
++
++impl Parser {
++    /// A parser from the rewritten model's bytes: input `[1, 3, 512, 512]`, output `logits` `[1, 19, 64, 64]`.
++    pub fn new(onnx: &[u8]) -> Result<Parser, String> {
++        let g = graph::load(onnx).map_err(|e| e.to_string())?;
++        let outputs = g.outputs.clone();
++        let net = Net::new(g).map_err(|e: NetError| e.to_string())?;
++        if net.input_shape() != Some(&[1, 3, SIDE, SIDE]) {
++            return Err("the face parser's input is not [1, 3, 512, 512]".into());
++        }
++        let shapes = net.validate_input(&[1, 3, SIDE, SIDE]).map_err(|e| e.to_string())?;
++        let i = outputs.iter().position(|n| n == "logits").ok_or("the face parser has no output `logits`")?;
++        if shapes.get(i).map(Vec::as_slice) != Some(&[1, CLASSES, OUT, OUT]) {
++            return Err("the face parser's output is not [1, 19, 64, 64]".into());
++        }
++        Ok(Parser { net })
++    }
++
++    /// The crop parsed for a detected face: 2× its box, centred a little above it (the hair), eyes level.
++    pub fn roi(face: &Face, width: usize, height: usize) -> Option<Roi> {
++        let (w, h) = (width as f32, height as f32);
++        let (bw, bh) = ((face.x1 - face.x0) * w, (face.y1 - face.y0) * h);
++        let (r, l) = (face.landmarks[0], face.landmarks[1]);
++        let roi = Roi {
++            cx: (face.x0 + face.x1) * 0.5 * w,
++            cy: (face.y0 + face.y1) * 0.5 * h - 0.1 * bh,
++            side: bw.max(bh) * 2.0,
++            angle: ((l.1 - r.1) * h).atan2((l.0 - r.0) * w),
++        };
++        (roi.side.is_finite() && roi.side >= 16.0 && roi.cx.is_finite() && roi.cy.is_finite() && roi.angle.is_finite()).then_some(roi)
++    }
++
++    /// The skin probability of the crop `roi` of `img`.
++    pub fn parse(&self, img: &Rgb, roi: Roi) -> Result<Parsed, String> {
++        if img.width == 0 || img.height == 0 || img.data.len() < img.width * img.height * 3 {
++            return Err("an empty picture".into());
++        }
++        let n = SIDE;
++        let mut x = vec![0.0f32; 3 * n * n];
++        for j in 0..n {
++            for i in 0..n {
++                let (px, py) = roi.to_photo((i as f32 + 0.5) / n as f32, (j as f32 + 0.5) / n as f32);
++                let c = sample(img, px, py);
++                for k in 0..3 {
++                    x[k * n * n + j * n + i] = (c[k] / 255.0 - MEAN[k]) / STD[k];
++                }
++            }
++        }
++        let out = self.net.run(Tensor::new(vec![1, 3, n, n], x).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
++        let lg = out.iter().find(|(k, _)| k == "logits").map(|(_, t)| &t.data).ok_or("the face parser gave no logits")?;
++        if lg.len() != CLASSES * OUT * OUT {
++            return Err("the face parser gave the wrong number of logits".into());
++        }
++        // bilinear (align_corners, as the model was trained) logits on the map grid, then softmax
++        let mut skin = vec![0u8; MAP * MAP];
++        let mut l = [0.0f32; CLASSES];
++        for v in 0..MAP {
++            let fy = v as f32 * (OUT - 1) as f32 / (MAP - 1) as f32;
++            let (y0, ty) = (fy.floor() as usize, fy.fract());
++            let y1 = (y0 + 1).min(OUT - 1);
++            for u in 0..MAP {
++                let fx = u as f32 * (OUT - 1) as f32 / (MAP - 1) as f32;
++                let (x0, tx) = (fx.floor() as usize, fx.fract());
++                let x1 = (x0 + 1).min(OUT - 1);
++                for (c, lc) in l.iter_mut().enumerate() {
++                    let p = &lg[c * OUT * OUT..(c + 1) * OUT * OUT];
++                    let a = p[y0 * OUT + x0] * (1.0 - tx) + p[y0 * OUT + x1] * tx;
++                    let b = p[y1 * OUT + x0] * (1.0 - tx) + p[y1 * OUT + x1] * tx;
++                    *lc = a * (1.0 - ty) + b * ty;
++                }
++                let m = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++                let (mut all, mut sk) = (0.0f32, 0.0f32);
++                for (c, &lc) in l.iter().enumerate() {
++                    let e = (lc - m).exp();
++                    all += e;
++                    if SKIN.contains(&c) {
++                        sk += e;
++                    }
++                }
++                let p = if all > 0.0 && all.is_finite() { sk / all } else { 0.0 };
++                skin[v * MAP + u] = (p.clamp(0.0, 1.0) * 255.0).round() as u8;
++            }
++        }
++        Ok(Parsed { roi, skin })
++    }
++}
++
++/// Bilinear sample, edge pixels repeated outside the photo (a crop past the frame).
++fn sample(img: &Rgb, x: f32, y: f32) -> [f32; 3] {
++    let (w, h) = (img.width, img.height);
++    let fx = (x - 0.5).clamp(0.0, (w - 1) as f32);
++    let fy = (y - 0.5).clamp(0.0, (h - 1) as f32);
++    if !(fx.is_finite() && fy.is_finite()) {
++        return [0.0; 3];
++    }
++    let (x0, y0) = (fx as usize, fy as usize);
++    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
++    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
++    let px = |x: usize, y: usize, c: usize| img.data.get((y * w + x) * 3 + c).map_or(0.0, |&b| f32::from(b));
++    let mut o = [0.0f32; 3];
++    for (c, v) in o.iter_mut().enumerate() {
++        let a = px(x0, y0, c) * (1.0 - tx) + px(x1, y0, c) * tx;
++        let b = px(x0, y1, c) * (1.0 - tx) + px(x1, y1, c) * tx;
++        *v = a * (1.0 - ty) + b * ty;
++    }
++    o
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// With the model at `$LIGHTCRAFT_FACE_PARSE` (the rewritten file): it loads and labels a flat skin-coloured
++    /// square as skin in the middle.
++    #[test]
++    fn parses_with_the_model_when_given() {
++        let Some(path) = std::env::var_os("LIGHTCRAFT_FACE_PARSE") else { return };
++        let Ok(bytes) = std::fs::read(path) else { return };
++        let p = match Parser::new(&bytes) {
++            Ok(p) => p,
++            Err(e) => {
++                assert!(false, "{e}");
++                return;
++            }
++        };
++        let (w, h) = (256usize, 256usize);
++        let data: Vec<u8> = (0..w * h).flat_map(|_| [200u8, 150, 120]).collect();
++        let face = Face { x0: 0.3, y0: 0.3, x1: 0.7, y1: 0.7, score: 0.9, landmarks: [(0.4, 0.45), (0.6, 0.45), (0.5, 0.55), (0.42, 0.62), (0.58, 0.62)] };
++        let roi = Parser::roi(&face, w, h).unwrap_or(Roi { cx: 128.0, cy: 128.0, side: 200.0, angle: 0.0 });
++        let t = web_time::Instant::now();
++        let out = p.parse(&Rgb { data: &data, width: w, height: h }, roi);
++        eprintln!("face parse: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
++        assert!(matches!(&out, Ok(o) if o.skin.len() == MAP * MAP), "{out:?}");
++    }
++}
 diff --git a/crates/faces/tests/face_mesh.rs b/crates/faces/tests/face_mesh.rs
 new file mode 100644
 index 000000000..d42cf71cf
@@ -2853,7 +3776,7 @@ index c4021e03e..37cd2a6fb 100644
      use super::*;
 diff --git a/crates/gpu/src/render/beauty.rs b/crates/gpu/src/render/beauty.rs
 new file mode 100644
-index 000000000..2683b97ab
+index 000000000..4741ddb00
 --- /dev/null
 +++ b/crates/gpu/src/render/beauty.rs
 @@ -0,0 +1,163 @@
@@ -2958,17 +3881,17 @@ index 000000000..2683b97ab
 +fn warp(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, limit: Option<&Buf>) -> Buf {
 +    let s = &*plan.settings;
 +    let (w, h) = (plan.w, plan.h);
-+    let Some((k_eye, k_slim)) = beauty::warp_amounts(&s.beauty) else { return img };
 +    let faces = beauty::warp_faces(s, &plan.frame, w, h);
-+    // v2 (the face mesh): the jawline warp runs on the host, as the CPU's
++    // v2 (the face mesh): the face-shape warp runs on the host, as the CPU's
 +    let meshes = beauty::v2::mesh_faces(s, &plan.frame, w, h);
-+    if !meshes.is_empty() {
++    if !meshes.is_empty() && beauty::v2::wants_warp(s) {
 +        let mut host = cx.read_rgb(&img, w, h);
 +        let lim = limit.map(|l| cx.read_plane(l, w, h));
 +        if beauty::v2::warp(&mut host, s, &meshes, &faces, lim.as_ref()) {
 +            return cx.gpu.upload(super::rgb_words(&host));
 +        }
 +    }
++    let Some((k_eye, k_slim)) = beauty::warp_amounts(&s.beauty) else { return img };
 +    if faces.is_empty() || w < 2 || h < 2 {
 +        return img;
 +    }
@@ -2986,7 +3909,7 @@ index 000000000..2683b97ab
 +    let (w, h) = (plan.w, plan.h);
 +    // v2 (the face mesh) runs on the host, so CPU and GPU renders stay identical
 +    let meshes = beauty::v2::mesh_faces(s, &plan.frame, w, h);
-+    if !meshes.is_empty() && beauty::params(s, plan.px_per_long as f32).is_some() {
++    if !meshes.is_empty() && beauty::v2::wants_tone(s) {
 +        let mut host = cx.read_rgb(&img, w, h);
 +        let lim = limit.map(|l| cx.read_plane(l, w, h));
 +        let excludes = beauty::exclude_faces(s, &plan.frame, w, h);
@@ -3975,7 +4898,7 @@ index 000000000..165d25f63
 +}
 diff --git a/crates/pipeline/src/beauty.rs b/crates/pipeline/src/beauty.rs
 new file mode 100644
-index 000000000..a3f27eae6
+index 000000000..5dda05685
 --- /dev/null
 +++ b/crates/pipeline/src/beauty.rs
 @@ -0,0 +1,2385 @@
@@ -5064,7 +5987,7 @@ index 000000000..a3f27eae6
 +/// The dense points of face `i` mapped by `p`, when the engine found a full, finite mesh for it.
 +fn mesh_of(s: &DevelopSettings, i: usize, p: &dyn Fn(f64, f64) -> [f32; 2]) -> Option<Vec<[f32; 2]>> {
 +    let m = s.beauty.mesh.as_deref()?.get(i)?;
-+    if m.len() != lightcraft_develop::MESH_POINTS || !m.iter().flatten().all(|v| v.is_finite() && v.abs() < 1e3) {
++    if !lightcraft_develop::is_mesh(m) || !m.iter().flatten().all(|v| v.is_finite() && v.abs() < 1e3) {
 +        return None;
 +    }
 +    Some(s.beauty.aligned_mesh(m, i, p))
@@ -6366,10 +7289,10 @@ index 000000000..a3f27eae6
 +}
 diff --git a/crates/pipeline/src/beauty/v2.rs b/crates/pipeline/src/beauty/v2.rs
 new file mode 100644
-index 000000000..b52af2e05
+index 000000000..d7a10449e
 --- /dev/null
 +++ b/crates/pipeline/src/beauty/v2.rs
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,1376 @@
 +//! Beauty v2 (the `beauty` branch): when the dense face mesh is available, smoothing, whitening
 +//! and face slimming work from the face's own shape instead of a colour guess.
 +//!
@@ -6393,7 +7316,7 @@ index 000000000..b52af2e05
 +use lightcraft_raster::blur::gaussian;
 +use lightcraft_raster::{Plane, Rgb32f};
 +
-+use super::{ExcludeFace, MAX_FACES, WarpFace, amounts, at, bilinear, exclude_weight, mesh_of, mul_limit, poly_sd, smoothstep, warp_src};
++use super::{ExcludeFace, MAX_FACES, WarpFace, at, bilinear, exclude_weight, mesh_of, mul_limit, poly_sd, smoothstep, warp_src};
 +use crate::geometry::Frame;
 +use crate::local::{guided_fast, log_lum};
 +use crate::{for_rows, masks};
@@ -6405,17 +7328,72 @@ index 000000000..b52af2e05
 +];
 +/// The lower outline: image-left ear, jaw angle, chin, jaw angle, image-right ear.
 +pub const JAW_LINE: [usize; 21] = [234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397, 288, 361, 323, 454];
-+/// Points that must not move when the jaw is slimmed (nose, eye corners, mouth, forehead, chin).
-+const ANCHORS: [usize; 9] = [1, 33, 263, 61, 291, 0, 17, 10, 152];
 +
 +/// One face's dense points in output pixels and its width (px).
 +#[derive(Clone, Debug)]
 +pub struct MeshFace {
 +    pub pts: Vec<[f32; 2]>,
 +    pub width: f32,
++    /// The AI face parser's skin probability for this face, when it ran.
++    pub skin: Option<SkinMap>,
++}
++
++/// A [lightcraft_develop::FaceParse] placed in output pixels.
++#[derive(Clone, Debug)]
++pub struct SkinMap {
++    /// output pixel → grid: `[u, v] = m · [x - ox, y - oy]` (u, v from 0 to 1 across the grid)
++    m: [[f32; 2]; 2],
++    o: [f32; 2],
++    side: usize,
++    data: Vec<u8>,
++}
++
++impl SkinMap {
++    fn of(fp: &lightcraft_develop::FaceParse, p: &dyn Fn(f64, f64) -> [f32; 2]) -> Option<SkinMap> {
++        if fp.side < 2 || fp.skin.len() != fp.side * fp.side {
++            return None;
++        }
++        let at = |q: [f32; 2]| p(f64::from(q[0]), f64::from(q[1]));
++        let o = at(fp.origin);
++        let a = at([fp.origin[0] + fp.ux[0], fp.origin[1] + fp.ux[1]]);
++        let b = at([fp.origin[0] + fp.uy[0], fp.origin[1] + fp.uy[1]]);
++        let (ax, ay, bx, by) = (a[0] - o[0], a[1] - o[1], b[0] - o[0], b[1] - o[1]);
++        let det = ax * by - bx * ay;
++        if !det.is_finite() || det.abs() < 1e-6 {
++            return None;
++        }
++        Some(SkinMap { m: [[by / det, -bx / det], [-ay / det, ax / det]], o, side: fp.side, data: fp.skin.clone() })
++    }
++
++    /// The skin probability at an output pixel, or `None` far outside the parsed crop.
++    fn at(&self, x: f32, y: f32) -> Option<f32> {
++        let (dx, dy) = (x - self.o[0], y - self.o[1]);
++        let u = self.m[0][0] * dx + self.m[0][1] * dy;
++        let v = self.m[1][0] * dx + self.m[1][1] * dy;
++        // past the crop's edge (a neck running out of it): the edge's value carried on, up to half a crop
++        if !(-0.5..=1.5).contains(&u) || !(-0.5..=1.5).contains(&v) || !u.is_finite() || !v.is_finite() {
++            return None;
++        }
++        let (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
++        let n = self.side - 1;
++        let (fx, fy) = (u * n as f32, v * n as f32);
++        let (x0, y0) = ((fx as usize).min(n), (fy as usize).min(n));
++        let (x1, y1) = ((x0 + 1).min(n), (y0 + 1).min(n));
++        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
++        let g = |x: usize, y: usize| f32::from(self.data[y * self.side + x]) / 255.0;
++        Some((g(x0, y0) * (1.0 - tx) + g(x1, y0) * tx) * (1.0 - ty) + (g(x0, y1) * (1.0 - tx) + g(x1, y1) * tx) * ty)
++    }
 +}
 +
 +impl MeshFace {
++    /// The same face in a picture whose origin is at `off`.
++    fn shifted(&self, off: [f32; 2]) -> MeshFace {
++        MeshFace {
++            pts: self.pts.iter().map(|q| [q[0] - off[0], q[1] - off[1]]).collect(),
++            width: self.width,
++            skin: self.skin.as_ref().map(|m| SkinMap { o: [m.o[0] - off[0], m.o[1] - off[1]], ..m.clone() }),
++        }
++    }
 +    fn oval(&self) -> Vec<[f32; 2]> {
 +        FACE_OVAL.iter().map(|&i| at(&self.pts, i)).collect()
 +    }
@@ -6445,7 +7423,8 @@ index 000000000..b52af2e05
 +            let pts = mesh_of(s, i, &p)?;
 +            let (lo, hi) = FACE_OVAL.iter().map(|&k| at(&pts, k)[0]).fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
 +            let width = hi - lo;
-+            (width.is_finite() && width > 8.0 && pts.iter().flatten().all(|v| v.is_finite())).then_some(MeshFace { pts, width })
++            let skin = s.beauty.parse.as_deref().and_then(|v| v.get(i)).and_then(Option::as_ref).and_then(|fp| SkinMap::of(fp, &p));
++            (width.is_finite() && width > 8.0 && pts.iter().flatten().all(|v| v.is_finite())).then_some(MeshFace { pts, width, skin })
 +        })
 +        .collect();
 +    out.sort_by(|a, b| b.width.total_cmp(&a.width));
@@ -6530,18 +7509,122 @@ index 000000000..b52af2e05
 +            inv3(cov).map(|ic| (mu, ic))
 +        });
 +        let model = model.flatten();
-+        for y in y0..y1 {
-+            for x in x0..x1 {
-+                let k = core(x, y);
-+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-+                let ext = match &model {
-+                    Some((mu, ic)) => {
-+                        let (dx, dy) = ((px - ex) / erx, (py - ey) / ery);
-+                        let near = 1.0 - smoothstep(0.8, 1.2, (dx * dx + dy * dy).sqrt());
-+                        if near <= 0.0 {
-+                            0.0
-+                        } else {
-+                            let l = skin_lab(img.data[y * w + x], gain).map(f64::from);
++        // hair (or a dark hat, glasses frame) over the face: unlike shaded skin it changes the colour's
++        // chromaticity (a/L, b/L), not only its lightness. Fit the face's chromaticity robustly (twice: the second
++        // pass without what the first marked as not skin) and fade the oval out where a pixel is far from it.
++        let chroma = |c: [f32; 3]| {
++            let l = skin_lab(c, gain);
++            let ll = l[0].max(0.05);
++            [f64::from(l[1] / ll), f64::from(l[2] / ll), f64::from(l[0])]
++        };
++        let mut samples: Vec<[f64; 2]> = Vec::new();
++        let mut lights: Vec<f64> = Vec::new();
++        for y in (y0..y1).step_by(2) {
++            for x in (x0..x1).step_by(2) {
++                if core(x, y) > 0.9 {
++                    let c = chroma(img.data[y * w + x]);
++                    if c.iter().all(|v| v.is_finite()) && c[2] > 0.12 {
++                        samples.push([c[0], c[1]]);
++                        lights.push(c[2]);
++                    }
++                }
++            }
++        }
++        let occ = (samples.len() >= 50).then(|| {
++            // first a median and median deviation (not pulled by a fringe that covers a third of the oval)
++            let med = |k: usize, v: &mut Vec<f64>| {
++                v.clear();
++                v.extend(samples.iter().map(|q| q[k]));
++                v.sort_by(f64::total_cmp);
++                v[v.len() / 2]
++            };
++            let mut tmp = Vec::with_capacity(samples.len());
++            let m0 = [med(0, &mut tmp), med(1, &mut tmp)];
++            let mad = |k: usize, v: &mut Vec<f64>| {
++                v.clear();
++                v.extend(samples.iter().map(|q| (q[k] - m0[k]).abs()));
++                v.sort_by(f64::total_cmp);
++                (v[v.len() / 2] * 1.4826).max(0.012)
++            };
++            let sd = [mad(0, &mut tmp), mad(1, &mut tmp)];
++            // then the mean and covariance of what lies near it
++            let (mut n, mut m, mut q) = (0.0f64, [0.0f64; 2], [0.0f64; 3]);
++            for c in &samples {
++                if ((c[0] - m0[0]) / sd[0]).hypot((c[1] - m0[1]) / sd[1]) > 3.0 {
++                    continue;
++                }
++                n += 1.0;
++                m[0] += c[0];
++                m[1] += c[1];
++                q[0] += c[0] * c[0];
++                q[1] += c[0] * c[1];
++                q[2] += c[1] * c[1];
++            }
++            if n < 30.0 {
++                return None;
++            }
++            let mu = [m[0] / n, m[1] / n];
++            // a floor on the spread: smooth skin must not mark its own blush as hair
++            let (a, b, d) = (q[0] / n - mu[0] * mu[0] + 1.5e-4, q[1] / n - mu[0] * mu[1], q[2] / n - mu[1] * mu[1] + 1.5e-4);
++            let det = a * d - b * b;
++            (det.is_finite() && det > 1e-12).then(|| (mu, [[d / det, -b / det], [-b / det, a / det]]))
++        });
++        let occ = occ.flatten();
++        let l_med = if lights.is_empty() {
++            0.5
++        } else {
++            lights.sort_by(f64::total_cmp);
++            lights[lights.len() / 2]
++        };
++        // every row of the face's region at once; each pixel's colour converted once, and only when needed
++        let rw = x1 - x0;
++        let mut region = vec![0.0f32; rw * (y1 - y0)];
++        {
++            use rayon::prelude::*;
++            let (model, occ, skin) = (&model, &occ, &f.skin);
++            region.par_chunks_mut(rw).enumerate().for_each(|(j, row)| {
++                let y = y0 + j;
++                for (i, out) in row.iter_mut().enumerate() {
++                    let x = x0 + i;
++                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++                    let (dx, dy) = ((px - ex) / erx, (py - ey) / ery);
++                    let near = if model.is_some() { 1.0 - smoothstep(0.8, 1.2, (dx * dx + dy * dy).sqrt()) } else { 0.0 };
++                    let sd = poly_sd([px, py], &oval);
++                    let inside = 1.0 - smoothstep(-fe, fe, sd);
++                    if inside <= 0.0 && near <= 0.0 {
++                        continue;
++                    }
++                    // the AI face parser, where it looked: its skin probability decides
++                    let parsed = skin.as_ref().and_then(|m| m.at(px, py));
++                    let mut keep = parsed.map_or(1.0, |p| smoothstep(0.25, 0.75, p));
++                    if keep <= 0.0 {
++                        continue;
++                    }
++                    let lab = std::cell::OnceCell::new();
++                    let lab = || *lab.get_or_init(|| skin_lab(img.data[y * w + x], gain));
++                    if parsed.is_none()
++                        && let Some(o) = occ
++                    {
++                        let l = lab();
++                        let ll = l[0].max(0.05);
++                        let c = [f64::from(l[1] / ll), f64::from(l[2] / ll), f64::from(l[0])];
++                        let dist = chroma_dist(*o, [c[0], c[1]]);
++                        // hair is both far in chromaticity and darker than the face; shaded skin is only darker
++                        let dl = ((l_med - c[2]) / 0.12).max(0.0);
++                        let score = dist.hypot(dl);
++                        let far = if score.is_finite() { smoothstep(3.0, 5.0, score as f32) } else { 1.0 };
++                        // too dark to have a chromaticity at all
++                        let dark = 1.0 - smoothstep(0.05, 0.12, c[2] as f32);
++                        keep = 1.0 - far.max(dark);
++                        if keep <= 0.0 {
++                            continue;
++                        }
++                    }
++                    let clear = (1.0 - exclude_weight(px, py, excludes)).clamp(0.0, 1.0);
++                    let k = inside * clear;
++                    let ext = match model {
++                        Some((mu, ic)) if near > 0.0 => {
++                            let l = lab().map(f64::from);
 +                            let d = [l[0] - mu[0], l[1] - mu[1], l[2] - mu[2]];
 +                            let mut md = 0.0;
 +                            for i in 0..3 {
@@ -6550,13 +7633,17 @@ index 000000000..b52af2e05
 +                                }
 +                            }
 +                            let colour = if md.is_finite() { (1.0 - (md.max(0.0).sqrt() - 2.0) / 2.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
-+                            colour * near * (1.0 - exclude_weight(px, py, excludes)).clamp(0.0, 1.0)
++                            colour * near * clear
 +                        }
-+                    }
-+                    None => 0.0,
-+                };
-+                let v = k.max(ext);
-+                let a = &mut mask.data[y * w + x];
++                        _ => 0.0,
++                    };
++                    *out = k.max(ext) * keep;
++                }
++            });
++        }
++        for (j, row) in region.chunks_exact(rw).enumerate() {
++            for (i, &v) in row.iter().enumerate() {
++                let a = &mut mask.data[(y0 + j) * w + x0 + i];
 +                *a = a.max(v);
 +            }
 +        }
@@ -6565,10 +7652,434 @@ index 000000000..b52af2e05
 +    if sigma > 0.6 { gaussian(&mask, sigma) } else { mask }
 +}
 +
-+/// Smoothing and whitening with the mesh. Returns `false` (nothing done) when no face has a
-+/// mesh: the caller then runs the original stage.
++/// The last skin mask, by a fingerprint of what it was made from: a slider drag re-renders the same picture with
++/// the same faces many times, and the mask depends on neither the sliders nor anything after them.
++static MASK_CACHE: std::sync::Mutex<Option<(u64, std::sync::Arc<Plane>)>> = std::sync::Mutex::new(None);
++
++fn cached_skin_mask(img: &Rgb32f, gain: f32, faces: &[MeshFace], excludes: &[ExcludeFace]) -> Plane {
++    use std::hash::{Hash, Hasher};
++    let mut hs = std::collections::hash_map::DefaultHasher::new();
++    (img.width, img.height, gain.to_bits()).hash(&mut hs);
++    for f in faces {
++        f.width.to_bits().hash(&mut hs);
++        f.pts.iter().flatten().for_each(|v| v.to_bits().hash(&mut hs));
++        if let Some(m) = &f.skin {
++            m.o.iter().chain(m.m.iter().flatten()).for_each(|v| v.to_bits().hash(&mut hs));
++            m.data.hash(&mut hs);
++        }
++    }
++    for e in excludes {
++        e.feather.to_bits().hash(&mut hs);
++        e.eye.iter().flatten().flatten().chain(e.brow.iter().flatten().flatten()).chain(e.lip.iter().flatten()).for_each(|v| v.to_bits().hash(&mut hs));
++    }
++    // the picture: about 16k pixels spread over it (any edit before this stage changes them)
++    let step = (img.data.len() / 16_384).max(1) | 1;
++    img.data.iter().step_by(step).flatten().for_each(|v| v.to_bits().hash(&mut hs));
++    let key = hs.finish();
++    if let Some((k, m)) = MASK_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
++        && *k == key
++    {
++        return (**m).clone();
++    }
++    let m = skin_mask(img, gain, faces, excludes);
++    *MASK_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, std::sync::Arc::new(m.clone())));
++    m
++}
++
++/// The Mahalanobis distance of a chromaticity from a fitted (mean, inverse covariance).
++fn chroma_dist(o: ([f64; 2], [[f64; 2]; 2]), c: [f64; 2]) -> f64 {
++    let d = [c[0] - o.0[0], c[1] - o.0[1]];
++    (d[0] * (o.1[0][0] * d[0] + o.1[0][1] * d[1]) + d[1] * (o.1[1][0] * d[0] + o.1[1][1] * d[1])).max(0.0).sqrt()
++}
++
++/// The 0..1 amounts of the skin and detail sliders.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct ToneAmounts {
++    pub smooth: f32,
++    pub whiten: f32,
++    pub dark_circles: f32,
++    pub nasolabial: f32,
++    pub shine: f32,
++    pub eye_white: f32,
++    pub eye_bags: f32,
++    pub aegyo: f32,
++    pub pores: f32,
++    pub redness: f32,
++    pub contour: f32,
++    pub catchlight: f32,
++    pub auto: bool,
++}
++
++impl ToneAmounts {
++    pub fn of(b: &lightcraft_develop::Beauty) -> Option<ToneAmounts> {
++        if !b.active() {
++            return None;
++        }
++        let c = |v: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
++        let a = ToneAmounts {
++            smooth: c(b.smooth),
++            whiten: c(b.whiten),
++            dark_circles: c(b.dark_circles),
++            nasolabial: c(b.nasolabial),
++            shine: c(b.shine),
++            eye_white: c(b.eye_white),
++            eye_bags: c(b.eye_bags),
++            aegyo: c(b.aegyo),
++            pores: c(b.pores),
++            redness: c(b.redness),
++            contour: c(b.contour),
++            catchlight: c(b.catchlight),
++            auto: b.auto,
++        };
++        a.any().then_some(a)
++    }
++    fn any(&self) -> bool {
++        [
++            self.smooth, self.whiten, self.dark_circles, self.nasolabial, self.shine, self.eye_white, self.eye_bags, self.aegyo, self.pores,
++            self.redness, self.contour, self.catchlight,
++        ]
++        .iter()
++        .any(|v| *v > 0.0)
++    }
++    /// The frequency bands are needed.
++    fn bands(&self) -> bool {
++        self.smooth > 0.0 || self.dark_circles > 0.0 || self.nasolabial > 0.0 || self.shine > 0.0 || self.eye_bags > 0.0 || self.pores > 0.0
++    }
++    /// The per-feature regions are needed.
++    fn regions(&self) -> bool {
++        self.dark_circles > 0.0
++            || self.nasolabial > 0.0
++            || self.eye_white > 0.0
++            || self.shine > 0.0
++            || self.eye_bags > 0.0
++            || self.aegyo > 0.0
++            || self.contour > 0.0
++            || self.catchlight > 0.0
++    }
++    /// The skin's colour, averaged over the skin, is needed.
++    fn chroma(&self) -> bool {
++        self.smooth > 0.0 || self.dark_circles > 0.0 || self.nasolabial > 0.0 || self.shine > 0.0 || self.redness > 0.0
++    }
++}
++
++/// Whether the mesh stage has skin or detail work to do for `s`.
++pub fn wants_tone(s: &DevelopSettings) -> bool {
++    ToneAmounts::of(&s.beauty).is_some()
++}
++
++fn seg_dist(q: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, f32) {
++    let (vx, vy) = (b[0] - a[0], b[1] - a[1]);
++    let l2 = (vx * vx + vy * vy).max(1e-6);
++    let t = ((q[0] - a[0]) * vx + (q[1] - a[1]) * vy) / l2;
++    let tc = t.clamp(0.0, 1.0);
++    ((q[0] - a[0] - vx * tc).hypot(q[1] - a[1] - vy * tc), t)
++}
++
++fn polyline_dist(q: [f32; 2], line: &[[f32; 2]]) -> f32 {
++    line.windows(2).map(|s| seg_dist(q, s[0], s[1]).0).fold(f32::MAX, f32::min)
++}
++
++/// One iris: centre, radius (px) and the eye's brightest level (log2), for the catchlight.
++#[derive(Clone, Copy, Debug)]
++struct Iris {
++    c: [f32; 2],
++    r: f32,
++    top: f32,
++}
++
++/// Where the detail sliders act, per pixel.
++struct DetailWeights {
++    /// Under the eyes (dark circles, eye bags).
++    under: Plane,
++    /// The smile lines.
++    naso: Plane,
++    /// The eye openings, and each eye's brightest level (to tell the white from the iris).
++    eye: Plane,
++    eye_top: Plane,
++    /// The face outline itself (no neck, hands or ears): where shine is taken down.
++    core: Plane,
++    /// 臥蠶: the highlight just under the lid and the soft shadow below it (signed EV weights).
++    aegyo: Plane,
++    /// 立體修容: shading (−) and highlights (+), signed weights.
++    contour: Plane,
++    irises: Vec<Iris>,
++}
++
++fn detail_weights(l: &Plane, faces: &[MeshFace], a: &ToneAmounts) -> DetailWeights {
++    let (w, h) = (l.width, l.height);
++    let mut dw = DetailWeights {
++        under: Plane::new(w, h),
++        naso: Plane::new(w, h),
++        eye: Plane::new(w, h),
++        eye_top: Plane::new(w, h),
++        core: Plane::new(w, h),
++        aegyo: Plane::new(w, h),
++        contour: Plane::new(w, h),
++        irises: Vec::new(),
++    };
++    let want_eye = a.eye_white > 0.0 || a.catchlight > 0.0;
++    // the pixels within `pad` of the box round `pts`
++    let bbox = |pts: &[[f32; 2]], pad: f32| {
++        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
++        for q in pts {
++            x0 = x0.min(q[0]);
++            y0 = y0.min(q[1]);
++            x1 = x1.max(q[0]);
++            y1 = y1.max(q[1]);
++        }
++        (
++            ((x0 - pad).floor().max(0.0) as usize).min(w),
++            ((y0 - pad).floor().max(0.0) as usize).min(h),
++            ((x1 + pad).ceil().max(0.0) as usize).min(w),
++            ((y1 + pad).ceil().max(0.0) as usize).min(h),
++        )
++    };
++    let paint = |plane: &mut Plane, poly: &[[f32; 2]], fe: f32, extra: &dyn Fn([f32; 2]) -> f32| {
++        let (x0, y0, x1, y1) = bbox(poly, fe * 2.0);
++        for y in y0..y1 {
++            for x in x0..x1 {
++                let q = [x as f32 + 0.5, y as f32 + 0.5];
++                let v = (1.0 - smoothstep(-fe, fe, poly_sd(q, poly))) * extra(q);
++                let a = &mut plane.data[y * w + x];
++                *a = a.max(v);
++            }
++        }
++    };
++    // a signed field added inside a box (contour, aegyo)
++    let add = |plane: &mut Plane, pts: &[[f32; 2]], pad: f32, f: &dyn Fn([f32; 2]) -> f32| {
++        let (x0, y0, x1, y1) = bbox(pts, pad);
++        for y in y0..y1 {
++            for x in x0..x1 {
++                let v = f([x as f32 + 0.5, y as f32 + 0.5]);
++                if v.is_finite() {
++                    plane.data[y * w + x] += v;
++                }
++            }
++        }
++    };
++    for f in faces {
++        let p = |i: usize| at(&f.pts, i);
++        let fw = f.width;
++        let top = {
++            let (a, b) = (p(10), p(168));
++            [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
++        };
++        let chin = p(152);
++        let len = (chin[0] - top[0]).hypot(chin[1] - top[1]).max(1.0);
++        let down = [(chin[0] - top[0]) / len, (chin[1] - top[1]) / len];
++        let oval = f.oval();
++        paint(&mut dw.core, &oval, fw * 0.02, &|_| 1.0);
++        for ring in super::mesh_ix::EYE_RING {
++            let pts: Vec<[f32; 2]> = ring.iter().map(|&i| p(i)).collect();
++            let (oc, ic) = (pts[0], pts[8]); // outer and inner corner
++            let ew = (ic[0] - oc[0]).hypot(ic[1] - oc[1]).max(2.0);
++            // under the eye: the lower lid and the same line pushed down over the tear trough
++            let lid: Vec<[f32; 2]> = pts[0..=8].to_vec();
++            let d = ew * 0.75;
++            let mut poly = lid.clone();
++            for q in lid.iter().rev() {
++                poly.push([q[0] + down[0] * d, q[1] + down[1] * d]);
++            }
++            paint(&mut dw.under, &poly, ew * 0.12, &|q| 1.0 - smoothstep(d * 0.3, d * 1.0, polyline_dist(q, &lid)));
++            if a.aegyo > 0.0 {
++                // along the lid, between the corners: a bright band, then a soft crease
++                let (ux, uy) = ((ic[0] - oc[0]) / ew, (ic[1] - oc[1]) / ew);
++                add(&mut dw.aegyo, &poly, ew * 0.1, &|q| {
++                    let t = ((q[0] - oc[0]) * ux + (q[1] - oc[1]) * uy) / ew;
++                    let along = smoothstep(0.05, 0.25, t) * (1.0 - smoothstep(0.75, 0.97, t));
++                    let dd = polyline_dist(q, &lid);
++                    let below = ((q[0] - lid[4][0]) * down[0] + (q[1] - lid[4][1]) * down[1]).max(0.0);
++                    let on = if below > 0.0 || dd > ew * 0.05 { 1.0 } else { 0.0 };
++                    let g = |c: f32, s: f32| (-((dd - c) / s).powi(2)).exp();
++                    along * on * (g(ew * 0.16, ew * 0.07) - 0.45 * g(ew * 0.36, ew * 0.07))
++                });
++            }
++            if want_eye {
++                // the eye opening, and its brightest level (the white)
++                let fe = (ew * 0.03).max(0.6);
++                paint(&mut dw.eye, &pts, fe, &|_| 1.0);
++                let (bx0, by0, bx1, by1) = bbox(&pts, 0.0);
++                let mut vals: Vec<(f32, usize, usize)> = Vec::new();
++                for y in by0..by1 {
++                    for x in bx0..bx1 {
++                        if poly_sd([x as f32 + 0.5, y as f32 + 0.5], &pts) < 0.0 {
++                            vals.push((l.data[y * w + x], x, y));
++                        }
++                    }
++                }
++                if vals.len() >= 8 {
++                    let mut ls: Vec<f32> = vals.iter().map(|v| v.0).collect();
++                    ls.sort_by(f32::total_cmp);
++                    let top = ls[(ls.len() * 9) / 10];
++                    for y in by0..by1 {
++                        for x in bx0..bx1 {
++                            dw.eye_top.data[y * w + x] = top;
++                        }
++                    }
++                    // the iris: from the landmarker's iris points when it gave them, else the dark part of the opening
++                    let centre = { let n = pts.len().max(1) as f32; let t = pts.iter().fold([0.0f32; 2], |a, q| [a[0] + q[0], a[1] + q[1]]); [t[0] / n, t[1] / n] };
++                    let placed = (f.pts.len() >= lightcraft_develop::MESH_IRIS_POINTS)
++                        .then(|| {
++                            [468usize, 473]
++                                .into_iter()
++                                .map(|c| {
++                                    let r = (1..5).map(|k| { let (a, b) = (p(c), p(c + k)); (a[0] - b[0]).hypot(a[1] - b[1]) }).sum::<f32>() / 4.0;
++                                    (p(c), r)
++                                })
++                                .min_by(|a, b| {
++                                    let d = |q: [f32; 2]| (q[0] - centre[0]).hypot(q[1] - centre[1]);
++                                    d(a.0).total_cmp(&d(b.0))
++                                })
++                        })
++                        .flatten()
++                        .filter(|(c, r)| r.is_finite() && *r > 0.5 && *r < ew * 0.45 && (c[0] - centre[0]).hypot(c[1] - centre[1]) < ew * 0.6);
++                    if let Some((c, r)) = placed {
++                        dw.irises.push(Iris { c, r, top });
++                    } else {
++                    let (mut sx, mut sy, mut sw) = (0.0f32, 0.0f32, 0.0f32);
++                    for &(v, x, y) in &vals {
++                        let k = smoothstep(top - 0.9, top - 1.8, v);
++                        sx += k * (x as f32 + 0.5);
++                        sy += k * (y as f32 + 0.5);
++                        sw += k;
++                    }
++                    if sw > 3.0 {
++                        dw.irises.push(Iris { c: [sx / sw, sy / sw], r: ew * 0.21, top });
++                    }
++                    }
++                }
++            }
++        }
++        // smile lines: from beside the nose wing to beside the mouth corner
++        let mouth_w = (p(291)[0] - p(61)[0]).hypot(p(291)[1] - p(61)[1]).max(2.0);
++        for (ala, corner, wing) in [(p(129), p(61), p(98)), (p(358), p(291), p(327))] {
++            let out = [ala[0] - wing[0], ala[1] - wing[1]];
++            let ol = out[0].hypot(out[1]).max(1e-3);
++            let out = [out[0] / ol, out[1] / ol];
++            let a0 = [ala[0] + out[0] * fw * 0.03 + down[0] * fw * 0.02, ala[1] + out[1] * fw * 0.03 + down[1] * fw * 0.02];
++            let side = [corner[0] - (p(61)[0] + p(291)[0]) * 0.5, corner[1] - (p(61)[1] + p(291)[1]) * 0.5];
++            let sl = side[0].hypot(side[1]).max(1e-3);
++            let b0 = [corner[0] + side[0] / sl * mouth_w * 0.12, corner[1] + side[1] / sl * mouth_w * 0.12];
++            let bw = fw * 0.07;
++            let poly = [
++                [a0[0] - out[0] * bw, a0[1] - out[1] * bw],
++                [a0[0] + out[0] * bw, a0[1] + out[1] * bw],
++                [b0[0] + out[0] * bw, b0[1] + out[1] * bw],
++                [b0[0] - out[0] * bw, b0[1] - out[1] * bw],
++            ];
++            paint(&mut dw.naso, &poly, bw * 0.6, &|q| {
++                let (dist, t) = seg_dist(q, a0, b0);
++                (1.0 - smoothstep(bw * 0.3, bw, dist)) * smoothstep(-0.1, 0.12, t) * (1.0 - smoothstep(0.95, 1.15, t))
++            });
++        }
++        if a.contour > 0.0 {
++            let blob = |q: [f32; 2], c: [f32; 2], r: f32| (-((q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2)) / (r * r)).exp();
++            // under the cheekbones: from beside the ear toward the mouth corner, a soft shadow
++            for (ear, mid) in [(p(93), p(207)), (p(323), p(427))] {
++                let a0 = [ear[0] + down[0] * fw * 0.02, ear[1] + down[1] * fw * 0.02];
++                let b0 = [mid[0] + (ear[0] - mid[0]) * 0.25, mid[1] + (ear[1] - mid[1]) * 0.25];
++                let bw = fw * 0.06;
++                add(&mut dw.contour, &[a0, b0], bw * 2.0, &|q| {
++                    let (dd, t) = seg_dist(q, a0, b0);
++                    -(-(dd / bw).powi(2)).exp() * smoothstep(-0.1, 0.2, t) * (1.0 - smoothstep(0.85, 1.1, t))
++                });
++            }
++            // along the jaw, just inside the outline
++            let n = JAW_LINE.len() as f32 - 1.0;
++            let jaw: Vec<[f32; 2]> = JAW_LINE.iter().map(|&i| p(i)).collect();
++            add(&mut dw.contour, &jaw, fw * 0.08, &|q| {
++                let (mut best, mut bu) = (f32::MAX, 0.0f32);
++                for (k, s) in jaw.windows(2).enumerate() {
++                    let (dd, _) = seg_dist(q, s[0], s[1]);
++                    if dd < best {
++                        best = dd;
++                        bu = ((k as f32 + 0.5) / n - 0.5).abs() * 2.0;
++                    }
++                }
++                let inside = poly_sd(q, &oval) < 0.0;
++                let band = (-(best / (fw * 0.035)).powi(2)).exp();
++                if inside { -0.7 * band * smoothstep(0.2, 0.4, bu) * (1.0 - smoothstep(0.85, 1.0, bu)) } else { 0.0 }
++            });
++            // highlights: cheekbones, the middle of the forehead, the chin
++            for (c, r, k) in [(p(117), fw * 0.07, 0.8), (p(346), fw * 0.07, 0.8), (p(151), fw * 0.09, 0.6), (p(199), fw * 0.05, 0.6)] {
++                add(&mut dw.contour, &[c], r * 2.5, &|q| k * blob(q, c, r));
++            }
++        }
++    }
++    dw
++}
++
++/// Per-photo strengths for 自動依膚況調整: how much blemish, under-eye shadow, crease and shine
++/// the skin actually has, relative to a typical face.
++struct AutoScale {
++    smooth: f32,
++    dark_circles: f32,
++    nasolabial: f32,
++    shine: f32,
++}
++
++/// Smoothing, whitening and the skin details with the mesh. Returns `false` (nothing done)
++/// when no face has a mesh: the caller then runs the original stage.
 +pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], excludes: &[ExcludeFace], limit: Option<&Plane>) -> bool {
-+    let Some((smooth, whiten)) = amounts(&s.beauty) else { return true };
++    let t = std::time::Instant::now();
++    let r = match face_region(faces, img.width, img.height) {
++        // only the faces' region (plus every blur's reach): a portrait's face is a few percent of the frame
++        Some((x0, y0, x1, y1)) => {
++            let (w, sw, sh) = (img.width, x1 - x0, y1 - y0);
++            let mut sub = Rgb32f::from_fn(sw, sh, |x, y| img.data[(y0 + y) * w + x0 + x]);
++            let lim = limit.map(|l| Plane::from_fn(sw, sh, |x, y| l.data.get((y0 + y) * w + x0 + x).copied().unwrap_or(0.0)));
++            let off = [x0 as f32, y0 as f32];
++            let fs: Vec<MeshFace> = faces.iter().map(|f| f.shifted(off)).collect();
++            let ex: Vec<ExcludeFace> = excludes.iter().map(|e| shift_exclude(e, off)).collect();
++            let r = apply_full(&mut sub, s, &fs, &ex, lim.as_ref());
++            for y in 0..sh {
++                img.data[(y0 + y) * w + x0..(y0 + y) * w + x1].copy_from_slice(&sub.data[y * sw..(y + 1) * sw]);
++            }
++            r
++        }
++        None => apply_full(img, s, faces, excludes, limit),
++    };
++    if std::env::var_os("LIGHTCRAFT_BEAUTY_PROFILE").is_some() {
++        eprintln!("[beauty] tone {}x{}: {:.1} ms", img.width, img.height, t.elapsed().as_secs_f64() * 1000.0);
++    }
++    r
++}
++
++/// The part of a `w`×`h` picture the tone stage can change around `faces` (the oval, the neck, and the widest
++/// blur's reach), or `None` when that is most of the picture anyway.
++fn face_region(faces: &[MeshFace], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
++    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
++    for f in faces {
++        let (c, fw, fh) = (f.centre(), f.width, f.height());
++        let m = fw * 0.35;
++        x0 = x0.min(c[0] - fw * 0.95 * 1.25 - m);
++        x1 = x1.max(c[0] + fw * 0.95 * 1.25 + m);
++        y0 = y0.min(c[1] - fh * 0.75 - m);
++        y1 = y1.max(c[1] + fh * 0.35 + fh * 1.05 * 1.25 + m);
++    }
++    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
++        return None;
++    }
++    let cl = |v: f32, hi: usize| (v.max(0.0) as usize).min(hi);
++    let (x0, x1, y0, y1) = (cl(x0.floor(), w), cl(x1.ceil(), w), cl(y0.floor(), h), cl(y1.ceil(), h));
++    let area = (x1.saturating_sub(x0)) * (y1.saturating_sub(y0));
++    (x1 > x0 + 8 && y1 > y0 + 8 && (area as f64) < 0.7 * (w * h) as f64).then_some((x0, y0, x1, y1))
++}
++
++fn shift_exclude(e: &ExcludeFace, off: [f32; 2]) -> ExcludeFace {
++    let mv = |q: &mut [f32; 2]| {
++        q[0] -= off[0];
++        q[1] -= off[1];
++    };
++    let mut e = e.clone();
++    e.eye.iter_mut().flatten().for_each(mv);
++    e.brow.iter_mut().flatten().for_each(mv);
++    e.lip.iter_mut().for_each(mv);
++    e
++}
++
++fn apply_full(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], excludes: &[ExcludeFace], limit: Option<&Plane>) -> bool {
++    let Some(mut a) = ToneAmounts::of(&s.beauty) else { return true };
 +    let (w, h) = (img.width, img.height);
 +    if faces.is_empty() || w < 4 || h < 4 {
 +        return false;
@@ -6576,38 +8087,128 @@ index 000000000..b52af2e05
 +    let gain = (s.light.exposure as f32).exp2();
 +    let gain = if gain.is_finite() { gain } else { 1.0 };
 +    let fw = faces[0].width;
-+    let mut mask = skin_mask(img, gain, faces, excludes);
++    let mut mask = cached_skin_mask(img, gain, faces, excludes);
 +    mul_limit(&mut mask, limit);
 +
 +    let l = img.map(log_lum);
-+    // frequency separation on log2 luminance
-+    let dlog = if smooth > 0.0 {
++    let dw = a.regions().then(|| detail_weights(&l, faces, &a));
++    // frequency separation on log2 luminance; the detail sliders work on the same bands
++    struct Bands {
++        base: Plane,
++        low: Plane,
++        num: Plane,
++        den: Plane,
++        num_n: Plane,
++        den_n: Plane,
++    }
++    let bands = a.bands().then(|| {
 +        let base = guided_fast(&l, (fw * 0.025).clamp(1.0, 96.0), 0.1);
 +        let fine_sigma = (fw * 0.006).max(0.8);
 +        let low = gaussian(&l, fine_sigma);
 +        // the base itself without pore-scale detail, so the three bands add up exactly
 +        let base = gaussian(&base, fine_sigma);
-+        let (k_mid, k_fine) = (0.72 * smooth, 0.05 * smooth);
++        // the surrounding skin's level (averaged over the skin only): what shadows are lifted to
++        // and what shine stands out from; the nearer skin for narrow creases
++        let mut mb = Plane::new(w, h);
++        for (i, v) in mb.data.iter_mut().enumerate() {
++            *v = base.data[i] * mask.data[i];
++        }
++        let sig = (fw * 0.07).clamp(1.0, 200.0);
++        let sig_n = (fw * 0.025).clamp(1.0, 80.0);
++        Bands { num: gaussian(&mb, sig), den: gaussian(&mask, sig), num_n: gaussian(&mb, sig_n), den_n: gaussian(&mask, sig_n), base, low }
++    });
++    // 自動: measure the skin, then scale the sliders by what this photo needs
++    if a.auto
++        && let Some(b) = &bands
++    {
++        let (mut n, mut blem, mut sh_n, mut shine_n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
++        let (mut under_n, mut under_s, mut naso_n, mut naso_s) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
++        for i in (0..w * h).step_by(3) {
++            let m = mask.data[i];
++            if m < 0.8 {
++                continue;
++            }
++            let mid = b.low.data[i] - b.base.data[i];
++            let around = if b.den.data[i] > 1e-3 { b.num.data[i] / b.den.data[i] } else { b.base.data[i] };
++            n += 1.0;
++            blem += mid.abs();
++            if b.base.data[i] - around > 0.25 {
++                shine_n += 1.0;
++            }
++            sh_n += 1.0;
++            if let Some(d) = &dw {
++                let (wu, wn) = (d.under.data[i], d.naso.data[i]);
++                under_n += wu;
++                under_s += wu * (around - b.base.data[i]).max(0.0);
++                naso_n += wn;
++                naso_s += wn * (around - b.base.data[i]).max(0.0);
++            }
++        }
++        if n > 100.0 {
++            let k = AutoScale {
++                smooth: (blem / n / 0.03).clamp(0.5, 1.4),
++                dark_circles: if under_n > 10.0 { (under_s / under_n / 0.18).clamp(0.4, 1.4) } else { 1.0 },
++                nasolabial: if naso_n > 10.0 { (naso_s / naso_n / 0.12).clamp(0.4, 1.4) } else { 1.0 },
++                shine: (shine_n / sh_n.max(1.0) / 0.05).clamp(0.3, 1.4),
++            };
++            a.smooth = (a.smooth * k.smooth).min(1.0);
++            a.dark_circles = (a.dark_circles * k.dark_circles).min(1.0);
++            a.nasolabial = (a.nasolabial * k.nasolabial).min(1.0);
++            a.shine = (a.shine * k.shine).min(1.0);
++        }
++    }
++    let (smooth, whiten) = (a.smooth, a.whiten);
++    let dlog = bands.as_ref().map(|b| {
++        let k_fine = 0.05 * smooth;
 +        let mut d = Plane::new(w, h);
++        let mut dark = Plane::new(w, h);
 +        for_rows(&mut d.data, w, |y, row| {
 +            for (x, v) in row.iter_mut().enumerate() {
 +                let i = y * w + x;
-+                let (li, bi, gi) = (l.data[i], base.data[i], low.data[i]);
-+                let fine = li - gi;
-+                let mid = gi - bi;
++                let (li, bi, gi) = (l.data[i], b.base.data[i], b.low.data[i]);
++                let mut fine = li - gi;
++                let mut mid = gi - bi;
++                let (wu, wn) = dw.as_ref().map_or((0.0, 0.0), |d| (d.under.data[i], d.naso.data[i]));
++                let shine = a.shine * dw.as_ref().map_or(0.0, |d| d.core.data[i]);
++                let s_eff = smooth.max(wu * a.dark_circles * 0.8).max(wn * a.nasolabial * 0.9).max(wu * a.eye_bags * 0.9);
 +                // small dark spots: the mid band well below its surroundings
 +                let spot = ((-mid - 0.08) / 0.13).clamp(0.0, 1.0);
-+                let new = bi + mid * (1.0 - k_mid) * (1.0 - spot * smooth) + fine * (1.0 - k_fine);
++                if shine > 0.0 && mid > 0.0 {
++                    mid *= 1.0 - 0.5 * shine;
++                }
++                // finer pores: the dark pits more than the light texture between them
++                if a.pores > 0.0 {
++                    fine *= 1.0 - a.pores * if fine < 0.0 { 0.7 } else { 0.3 };
++                }
++                let mut new = bi + mid * (1.0 - 0.72 * s_eff) * (1.0 - spot * s_eff) + fine * (1.0 - k_fine);
++                let dn = b.den.data[i];
++                if dn > 1e-3 {
++                    let around = b.num.data[i] / dn;
++                    let near = if b.den_n.data[i] > 1e-3 { b.num_n.data[i] / b.den_n.data[i] } else { around };
++                    // shadows under the eyes and in the smile lines lifted toward the skin around
++                    let shadow = (around - bi).max(near - bi).clamp(0.0, 1.2);
++                    new += shadow * (0.85 * wu * a.dark_circles + 0.9 * wn * a.nasolabial) + 0.05 * wu * a.dark_circles;
++                    // eye bags: both the bulge and the crease below it flattened toward the skin near
++                    if a.eye_bags > 0.0 {
++                        new += (near - bi).clamp(-0.8, 0.8) * 0.8 * wu * a.eye_bags;
++                    }
++                    // oily highlights pulled down toward the skin around
++                    if shine > 0.0 {
++                        new -= (shine * 0.6 * (bi - around - 0.12).max(0.0)).min(0.6);
++                    }
++                }
 +                let dv = new - li;
 +                *v = if dv.is_finite() { dv } else { 0.0 };
 +            }
 +        });
-+        Some(d)
-+    } else {
-+        None
-+    };
++        // how much each pixel was darkened (shine): its colour then follows the skin around
++        for (o, v) in dark.data.iter_mut().zip(&d.data) {
++            *o = (-v).max(0.0);
++        }
++        (d, dark)
++    });
 +    // blotchy colour evened out: the skin's chromaticity, averaged over the skin only
-+    let even = (smooth > 0.0).then(|| {
++    let even = a.chroma().then(|| {
 +        let sigma = (fw * 0.05).clamp(1.0, 160.0);
 +        let den = gaussian(&mask, sigma);
 +        let ratio = |c: usize| {
@@ -6621,10 +8222,52 @@ index 000000000..b52af2e05
 +        };
 +        [ratio(0), ratio(1), ratio(2), den]
 +    });
++    let lum = |q: [f32; 3]| luminance_2020(q).max(1e-6);
 +
 +    for_rows(&mut img.data, w, |y, row| {
 +        for (x, c) in row.iter_mut().enumerate() {
 +            let i = y * w + x;
++            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
++            let lim = limit.map_or(1.0, |p| p.data.get(i).copied().unwrap_or(0.0));
++            // the whites of the eyes and the catchlight (outside the skin mask)
++            if let Some(d) = dw.as_ref() {
++                let we = d.eye.data[i] * lim;
++                if we > 0.0 {
++                    let y0 = luminance_2020(*c).max(1e-6);
++                    let q = c.map(|v| v / y0);
++                    if a.eye_white > 0.0 {
++                        let sat = q.iter().fold(f32::MIN, |m, v| m.max(*v)) - q.iter().fold(f32::MAX, |m, v| m.min(*v));
++                        let white = smoothstep(-1.8, -0.5, l.data[i] - d.eye_top.data[i]) * (1.0 - smoothstep(0.35, 0.9, sat));
++                        let k = we * white * a.eye_white;
++                        if k > 0.0 {
++                            let y1 = y0 * (0.6 * k).exp2();
++                            let o = q.map(|v| y1 * (v + (1.0 - v) * 0.7 * k));
++                            if o.iter().all(|v| v.is_finite()) {
++                                *c = o.map(|v| v.max(0.0));
++                            }
++                        }
++                    }
++                    if a.catchlight > 0.0 {
++                        for ir in &d.irises {
++                            // a small soft light up and toward the image's left in each iris
++                            let sc = [ir.c[0] - ir.r * 0.32, ir.c[1] - ir.r * 0.36];
++                            let rr = ((px - sc[0]).powi(2) + (py - sc[1]).powi(2)).sqrt() / (ir.r * 0.16);
++                            if rr < 2.0 {
++                                let k = (1.0 - smoothstep(0.55, 1.15, rr)) * 0.8 * a.catchlight * we;
++                                if k > 0.0 {
++                                    let target = (ir.top + 0.35).exp2();
++                                    let cur = luminance_2020(*c).max(1e-6);
++                                    let lifted = cur + (target.max(cur) - cur) * k * 0.9;
++                                    let o = c.map(|v| v / cur * lifted * (1.0 - 0.8 * k) + lifted * 0.8 * k);
++                                    if o.iter().all(|v| v.is_finite()) {
++                                        *c = o.map(|v| v.max(0.0));
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
 +            let m = mask.data[i].clamp(0.0, 1.0);
 +            if !(m > 0.0) {
 +                continue;
@@ -6634,8 +8277,21 @@ index 000000000..b52af2e05
 +            if let Some([r, g, b, den]) = &even {
 +                let dn = den.data[i];
 +                if dn > 1e-3 {
-+                    let t = 0.6 * smooth * m;
++                    let wu = dw.as_ref().map_or(0.0, |d| d.under.data[i] * a.dark_circles);
++                    let wn = dw.as_ref().map_or(0.0, |d| d.naso.data[i] * a.nasolabial);
++                    let sh = dlog.as_ref().map_or(0.0, |(_, k)| k.data[i]);
 +                    let qs = [r.data[i] / dn, g.data[i] / dn, b.data[i] / dn];
++                    // red patches: the red above the skin's own average taken back toward it
++                    if a.redness > 0.0 {
++                        let excess = (q[0] - qs[0]).max(0.0);
++                        q[0] -= excess * a.redness * m;
++                        // and the whole skin a little less flushed
++                        q[0] -= (q[0] - 1.0).max(0.0) * 0.12 * a.redness * m;
++                        let l1 = lum(q);
++                        q = q.map(|v| v / l1);
++                    }
++                    // the under-eye's blue / purple cast and shine's grey taken back to the skin's colour
++                    let t = ((0.6 * smooth).max(0.85 * wu).max(0.6 * wn).max((sh * 2.0 * a.shine).min(1.0)) * m).min(1.0);
 +                    for k in 0..3 {
 +                        q[k] += (qs[k] - q[k]) * t;
 +                    }
@@ -6645,7 +8301,10 @@ index 000000000..b52af2e05
 +            let lp = skin_lab(*c, gain)[0];
 +            let dark = ((0.85 - lp) / 0.5).clamp(0.0, 1.0);
 +            let lift = whiten * 0.32 * (0.6 + 0.4 * dark);
-+            let dl = dlog.as_ref().map_or(0.0, |d| d.data[i]);
++            let mut dl = dlog.as_ref().map_or(0.0, |(d, _)| d.data[i]);
++            if let Some(d) = dw.as_ref() {
++                dl += 0.28 * a.aegyo * d.aegyo.data[i] + 0.3 * a.contour * d.contour.data[i].clamp(-1.0, 1.0);
++            }
 +            let y1 = y0 * ((dl + lift) * m).exp2();
 +            let desat = 0.05 * whiten * m;
 +            let mut o = q.map(|v| y1 * (v + (1.0 - v) * desat));
@@ -6722,7 +8381,34 @@ index 000000000..b52af2e05
 +    }
 +}
 +
-+/// One face's jaw displacement sampled on a coarse grid (output px → how far content moved).
++/// The face-shape sliders, 0..1 (chin and mouth −1..1).
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Shape {
++    pub slim: f32,
++    pub cheek: f32,
++    pub jaw: f32,
++    pub chin: f32,
++    pub nose: f32,
++    pub mouth: f32,
++}
++
++impl Shape {
++    pub fn of(b: &lightcraft_develop::Beauty) -> Shape {
++        let c = |v: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
++        let s = |v: f64| if v.is_finite() { (v / 100.0).clamp(-1.0, 1.0) as f32 } else { 0.0 };
++        Shape { slim: c(b.slim), cheek: c(b.cheek), jaw: c(b.jaw), chin: s(b.chin), nose: c(b.nose_width), mouth: s(b.mouth_size) }
++    }
++    pub fn any(&self) -> bool {
++        self.slim > 0.0 || self.cheek > 0.0 || self.jaw > 0.0 || self.chin != 0.0 || self.nose > 0.0 || self.mouth != 0.0
++    }
++}
++
++/// Whether the mesh warp has anything to do for `s` (face shape or eye size).
++pub fn wants_warp(s: &DevelopSettings) -> bool {
++    Shape::of(&s.beauty).any() || super::warp_amounts(&s.beauty).is_some_and(|(e, _)| e > 0.0)
++}
++
++/// One face's shape displacement sampled on a coarse grid (output px → how far content moved).
 +struct JawField {
 +    x0: f32,
 +    y0: f32,
@@ -6732,8 +8418,11 @@ index 000000000..b52af2e05
 +    d: Vec<[f32; 2]>,
 +}
 +
++const NOSE_WINGS: [usize; 8] = [98, 64, 129, 48, 327, 294, 358, 278];
++const FIXED: [usize; 10] = [33, 133, 263, 362, 105, 334, 10, 1, 6, 168];
++
 +impl JawField {
-+    fn of(f: &MeshFace, amount: f32) -> Option<JawField> {
++    fn of(f: &MeshFace, sh: &Shape) -> Option<JawField> {
 +        let p = |i: usize| at(&f.pts, i);
 +        let top = {
 +            let (a, b) = (p(10), p(168));
@@ -6749,31 +8438,56 @@ index 000000000..b52af2e05
 +        let nrm = [ax[1], -ax[0]];
 +        let mut src: Vec<[f64; 2]> = Vec::new();
 +        let mut val: Vec<[f64; 2]> = Vec::new();
++        let push = |src: &mut Vec<[f64; 2]>, val: &mut Vec<[f64; 2]>, q: [f32; 2], d: [f32; 2]| {
++            if q.iter().chain(d.iter()).all(|v| v.is_finite())
++                && !src.iter().any(|s| (s[0] - q[0] as f64).abs() < 0.5 && (s[1] - q[1] as f64).abs() < 0.5)
++            {
++                src.push([q[0] as f64, q[1] as f64]);
++                val.push([d[0] as f64, d[1] as f64]);
++            }
++        };
++        let gauss = |u: f32, c: f32, s: f32| (-((u - c) / s).powi(2)).exp();
 +        let n = JAW_LINE.len() as f32 - 1.0;
 +        for (k, &idx) in JAW_LINE.iter().enumerate() {
 +            let q = p(idx);
 +            let rel = [q[0] - top[0], q[1] - top[1]];
 +            let side = rel[0] * nrm[0] + rel[1] * nrm[1];
 +            let u = ((k as f32 / n) - 0.5).abs() * 2.0; // 1 at the ears, 0 at the chin
-+            let wgt = (std::f32::consts::PI * (1.0 - u)).sin().max(0.0).powf(0.8);
-+            let inward = -side * amount * 0.09 * wgt;
-+            let up = -side.abs() * amount * 0.02 * wgt;
-+            src.push([q[0] as f64, q[1] as f64]);
-+            val.push([(nrm[0] * inward + ax[0] * up) as f64, (nrm[1] * inward + ax[1] * up) as f64]);
++            let w_slim = (std::f32::consts::PI * (1.0 - u)).sin().max(0.0).powf(0.8);
++            let (w_cheek, w_jaw, w_chin) = (gauss(u, 0.78, 0.13), gauss(u, 0.45, 0.15), gauss(u, 0.0, 0.18));
++            let inward = -side * (sh.slim * 0.09 * w_slim + sh.cheek * 0.10 * w_cheek + sh.jaw * 0.10 * w_jaw + sh.chin.max(0.0) * 0.05 * w_chin);
++            let up = -side.abs() * (sh.slim * 0.02 * w_slim + sh.jaw * 0.05 * w_jaw);
++            // chin longer (+) or shorter (−) along the face's axis
++            let along = sh.chin * 0.055 * len * w_chin;
++            push(&mut src, &mut val, q, [nrm[0] * inward + ax[0] * (up + along), nrm[1] * inward + ax[1] * (up + along)]);
++        }
++        // nose wings toward the nose's own line
++        let nose_tip = p(1);
++        for &idx in &NOSE_WINGS {
++            let q = p(idx);
++            let side = (q[0] - nose_tip[0]) * nrm[0] + (q[1] - nose_tip[1]) * nrm[1];
++            let inward = -side * 0.2 * sh.nose;
++            push(&mut src, &mut val, q, [nrm[0] * inward, nrm[1] * inward]);
++        }
++        // the mouth scaled about its centre
++        let ring = super::mesh_ix::LIP_OUTER;
++        let mc = {
++            let s = ring.iter().fold([0.0f32; 2], |a, &i| [a[0] + p(i)[0], a[1] + p(i)[1]]);
++            [s[0] / ring.len() as f32, s[1] / ring.len() as f32]
++        };
++        for &idx in &ring {
++            let q = p(idx);
++            let k = 0.14 * sh.mouth;
++            push(&mut src, &mut val, q, [(q[0] - mc[0]) * k, (q[1] - mc[1]) * k]);
++        }
++        for idx in FIXED {
++            push(&mut src, &mut val, p(idx), [0.0, 0.0]);
 +        }
 +        let ctr = f.centre();
-+        for idx in ANCHORS {
-+            let q = p(idx);
-+            if !src.iter().any(|s| (s[0] - q[0] as f64).abs() < 0.5 && (s[1] - q[1] as f64).abs() < 0.5) {
-+                src.push([q[0] as f64, q[1] as f64]);
-+                val.push([0.0, 0.0]);
-+            }
-+        }
-+        let ring = f.width * 1.15;
++        let rad = f.width * 1.15;
 +        for k in 0..24 {
 +            let a = std::f32::consts::TAU * k as f32 / 24.0;
-+            src.push([(ctr[0] + a.cos() * ring) as f64, (ctr[1] + a.sin() * ring) as f64]);
-+            val.push([0.0, 0.0]);
++            push(&mut src, &mut val, [ctr[0] + a.cos() * rad, ctr[1] + a.sin() * rad], [0.0, 0.0]);
 +        }
 +        let tps = Tps::fit(&src, &val)?;
 +        let step = (f.width / 48.0).max(2.0);
@@ -6785,7 +8499,7 @@ index 000000000..b52af2e05
 +        for j in 0..ny {
 +            for i in 0..nx {
 +                let (x, y) = (x0 + i as f32 * step, y0 + j as f32 * step);
-+                let rr = (x - ctr[0]).hypot(y - ctr[1]) / ring;
++                let rr = (x - ctr[0]).hypot(y - ctr[1]) / rad;
 +                let fade = ((1.1 - rr) / 0.25).clamp(0.0, 1.0);
 +                let v = tps.eval(x as f64, y as f64);
 +                d.push([v[0] as f32 * fade, v[1] as f32 * fade]);
@@ -6811,16 +8525,28 @@ index 000000000..b52af2e05
 +    }
 +}
 +
-+/// Face slimming (along the jawline) and eye enlarging with the mesh. Returns `false` when no
-+/// face has a mesh: the caller then runs the original warp.
++/// Face shape (jaw, cheeks, chin, nose, mouth) and eye enlarging with the mesh. Returns
++/// `false` when no face has a mesh: the caller then runs the original warp.
 +pub fn warp(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], eyes: &[WarpFace], limit: Option<&Plane>) -> bool {
-+    let Some((k_eye, _)) = super::warp_amounts(&s.beauty) else { return true };
++    let t = std::time::Instant::now();
++    let r = warp_full(img, s, faces, eyes, limit);
++    if std::env::var_os("LIGHTCRAFT_BEAUTY_PROFILE").is_some() {
++        eprintln!("[beauty] warp {}x{}: {:.1} ms", img.width, img.height, t.elapsed().as_secs_f64() * 1000.0);
++    }
++    r
++}
++
++fn warp_full(img: &mut Rgb32f, s: &DevelopSettings, faces: &[MeshFace], eyes: &[WarpFace], limit: Option<&Plane>) -> bool {
++    if !wants_warp(s) {
++        return true;
++    }
 +    let (w, h) = (img.width, img.height);
 +    if faces.is_empty() || w < 2 || h < 2 {
 +        return false;
 +    }
-+    let slim = if s.beauty.slim.is_finite() { (s.beauty.slim / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
-+    let fields: Vec<JawField> = if slim > 0.0 { faces.iter().filter_map(|f| JawField::of(f, slim)).collect() } else { Vec::new() };
++    let k_eye = super::warp_amounts(&s.beauty).map_or(0.0, |(e, _)| e);
++    let sh = Shape::of(&s.beauty);
++    let fields: Vec<JawField> = if sh.any() { faces.iter().filter_map(|f| JawField::of(f, &sh)).collect() } else { Vec::new() };
 +    if fields.is_empty() && k_eye <= 0.0 {
 +        return true;
 +    }
@@ -6870,6 +8596,44 @@ index 000000000..b52af2e05
 +    }
 +
 +    #[test]
++    fn hair_over_the_forehead_is_not_skin() {
++        // a round face of even skin with a dark, grey-brown fringe across its top
++        let (w, h) = (200usize, 200usize);
++        let mut pts = vec![[100.0f32, 100.0]; lightcraft_develop::MESH_POINTS];
++        let n = FACE_OVAL.len();
++        for (k, &i) in FACE_OVAL.iter().enumerate() {
++            let t = k as f32 / n as f32 * std::f32::consts::TAU;
++            pts[i] = [100.0 + 60.0 * t.sin(), 100.0 - 70.0 * t.cos()];
++        }
++        let face = MeshFace { pts, width: 120.0, skin: None };
++        let img = Rgb32f::from_fn(w, h, |x, y| {
++            if y < 60 { [0.02, 0.018, 0.016] } else if x < 60 && y > 120 { [0.12, 0.07, 0.048] } else { [0.42, 0.25, 0.17] }
++        });
++        let m = skin_mask(&img, 1.0, &[face], &[]);
++        let at = |x: usize, y: usize| m.data[y * w + x];
++        assert!(at(100, 110) > 0.9, "skin {}", at(100, 110));
++        assert!(at(100, 45) < 0.2, "hair {}", at(100, 45));
++        // the shaded side of the face (same colour, darker) stays skin
++        assert!(at(55, 140) > 0.9, "shade {}", at(55, 140));
++    }
++
++    #[test]
++    fn the_parsed_skin_map_is_read_where_it_was_placed() {
++        // a 4×4 grid over normalised [0.25, 0.75]² of a 200×100 output; skin only in its right half
++        let skin: Vec<u8> = (0..16).map(|i| if i % 4 >= 2 { 255 } else { 0 }).collect();
++        let fp = lightcraft_develop::FaceParse { origin: [0.25, 0.25], ux: [0.5, 0.0], uy: [0.0, 0.5], side: 4, skin };
++        let p = |x: f64, y: f64| [(x * 200.0) as f32, (y * 100.0) as f32];
++        let m = SkinMap::of(&fp, &p).expect("placed");
++        assert!(m.at(60.0, 50.0).is_some_and(|v| v < 0.05));
++        assert!(m.at(140.0, 50.0).is_some_and(|v| v > 0.95));
++        // past the edge: the edge value, then nothing
++        assert!(m.at(160.0, 50.0).is_some_and(|v| v > 0.95));
++        assert!(m.at(230.0, 50.0).is_none());
++        let s = MeshFace { pts: vec![], width: 1.0, skin: Some(m) }.shifted([100.0, 0.0]);
++        assert!(s.skin.as_ref().and_then(|m| m.at(40.0, 50.0)).is_some_and(|v| v > 0.95));
++    }
++
++    #[test]
 +    fn inverse_of_a_covariance() {
 +        let m = [[2.0, 0.5, 0.0], [0.5, 1.0, 0.2], [0.0, 0.2, 3.0]];
 +        let i = inv3(m).unwrap();
@@ -6879,6 +8643,30 @@ index 000000000..b52af2e05
 +                assert!((v - if r == c { 1.0 } else { 0.0 }).abs() < 1e-12);
 +            }
 +        }
++    }
++}
++
++#[cfg(test)]
++mod shape_tests {
++    use super::*;
++
++    #[test]
++    fn new_sliders_switch_the_stages_on() {
++        let mut s = DevelopSettings::default();
++        assert!(!wants_tone(&s) && !wants_warp(&s));
++        s.beauty.dark_circles = 30.0;
++        assert!(wants_tone(&s) && !wants_warp(&s));
++        s.beauty.dark_circles = 0.0;
++        s.beauty.chin = -20.0;
++        assert!(!wants_tone(&s) && wants_warp(&s));
++        let sh = Shape::of(&s.beauty);
++        assert!((sh.chin + 0.2).abs() < 1e-6 && sh.any());
++    }
++
++    #[test]
++    fn segment_distance() {
++        let (d, t) = seg_dist([5.0, 3.0], [0.0, 0.0], [10.0, 0.0]);
++        assert!((d - 3.0).abs() < 1e-6 && (t - 0.5).abs() < 1e-6);
 +    }
 +}
 diff --git a/crates/pipeline/src/lib.rs b/crates/pipeline/src/lib.rs
@@ -7005,10 +8793,10 @@ index b7d439626..1d8178b65 100644
  lightcraft-geom = { workspace = true }
 diff --git a/crates/ui-egui/locales/beauty/zh-hans.json b/crates/ui-egui/locales/beauty/zh-hans.json
 new file mode 100644
-index 000000000..1a0641bb7
+index 000000000..df6e7fbcb
 --- /dev/null
 +++ b/crates/ui-egui/locales/beauty/zh-hans.json
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,74 @@
 +{
 +  "Brush Residual Reflections": "刷选残留反射",
 +  "Reflection Brush Radius": "笔刷半径",
@@ -7047,15 +8835,48 @@ index 000000000..1a0641bb7
 +  "Copy Beauty Settings": "复制美颜",
 +  "Paste Beauty Settings": "粘贴美颜",
 +  "Beauty settings copied": "已复制美颜设置",
-+  "Beauty settings pasted": "已粘贴美颜设置"
++  "Beauty settings pasted": "已粘贴美颜设置",
++  "Skin details": "肤质细节",
++  "Face shape": "脸型",
++  "Makeup": "彩妆",
++  "Dark circles": "黑眼圈／泪沟",
++  "Smile lines": "法令纹",
++  "Shine": "去油光",
++  "Eye whites": "眼白提亮",
++  "Cheeks": "瘦脸颊",
++  "V jawline": "下颌线／V 脸",
++  "Chin": "下巴",
++  "Nose width": "缩鼻翼",
++  "Mouth size": "嘴巴大小",
++  "Natural look": "自然",
++  "Korean look": "韩系",
++  "Glam look": "网美",
++  "Reset look": "清除",
++  "Eye bags": "眼袋",
++  "Aegyo-sal": "卧蚕",
++  "Pores": "毛孔细致",
++  "Redness": "去泛红",
++  "Contour": "立体修容",
++  "Catchlight": "眼神光",
++  "Eyes and contour": "眼睛与修容",
++  "Right-click to delete": "右键可删除",
++  "Delete style": "删除风格",
++  "+ Save as my style": "＋存成我的风格",
++  "My style": "我的风格",
++  "Auto strength by skin": "按肤况自动调整",
++  "Each photo gets as much smoothing, under-eye, smile-line and shine work as its skin needs": "每张照片按肤况自动决定磨皮、黑眼圈、法令纹、去油光的力度",
++  "Reflection Quality": "品质",
++  "Standard Quality": "标准",
++  "High Quality": "高",
++  "Best Quality": "最高",
++  "High runs the model again at a larger size for finer detail (about 3× slower); Best also averages a mirrored run (about 6× slower).": "高：再用较大尺寸计算一次，细节更好（约慢 3–4 倍）；最高：另外加一次左右翻转平均（约慢 7 倍）。"
 +}
-\ No newline at end of file
 diff --git a/crates/ui-egui/locales/beauty/zh-hant.json b/crates/ui-egui/locales/beauty/zh-hant.json
 new file mode 100644
-index 000000000..c638af084
+index 000000000..5ccd61f43
 --- /dev/null
 +++ b/crates/ui-egui/locales/beauty/zh-hant.json
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,123 @@
 +{
 +  "Brush Residual Reflections": "刷選殘留反射",
 +  "Reflection Brush Radius": "筆刷半徑",
@@ -7143,9 +8964,42 @@ index 000000000..c638af084
 +  "Copy Beauty Settings": "複製美顏",
 +  "Paste Beauty Settings": "貼上美顏",
 +  "Beauty settings copied": "已複製美顏設定",
-+  "Beauty settings pasted": "已貼上美顏設定"
++  "Beauty settings pasted": "已貼上美顏設定",
++  "Skin details": "膚質細節",
++  "Face shape": "臉型",
++  "Makeup": "彩妝",
++  "Dark circles": "黑眼圈／淚溝",
++  "Smile lines": "法令紋",
++  "Shine": "去油光",
++  "Eye whites": "眼白提亮",
++  "Cheeks": "瘦臉頰",
++  "V jawline": "下顎線／V 臉",
++  "Chin": "下巴",
++  "Nose width": "縮鼻翼",
++  "Mouth size": "嘴巴大小",
++  "Natural look": "自然",
++  "Korean look": "韓系",
++  "Glam look": "網美",
++  "Reset look": "清除",
++  "Eye bags": "眼袋",
++  "Aegyo-sal": "臥蠶",
++  "Pores": "毛孔細緻",
++  "Redness": "去泛紅",
++  "Contour": "立體修容",
++  "Catchlight": "眼神光",
++  "Eyes and contour": "眼睛與修容",
++  "Right-click to delete": "按右鍵可刪除",
++  "Delete style": "刪除風格",
++  "+ Save as my style": "＋存成我的風格",
++  "My style": "我的風格",
++  "Auto strength by skin": "自動依膚況調整",
++  "Each photo gets as much smoothing, under-eye, smile-line and shine work as its skin needs": "每張照片依膚況自動決定磨皮、黑眼圈、法令紋、去油光的力道",
++  "Reflection Quality": "品質",
++  "Standard Quality": "標準",
++  "High Quality": "高",
++  "Best Quality": "最高",
++  "High runs the model again at a larger size for finer detail (about 3× slower); Best also averages a mirrored run (about 6× slower).": "高：再用較大尺寸計算一次，細節更好（約慢 3–4 倍）；最高：另外加一次左右翻轉平均（約慢 7 倍）。"
 +}
-\ No newline at end of file
 diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
 index 60bd75138..2d46f0862 100644
 --- a/crates/ui-egui/src/i18n.rs
@@ -7193,7 +9047,7 @@ index 905df6edf..9047fa5cb 100644
      ("view.soloSections", "Solo Mode", None, "Window>Edit Sections"),
      ("tool.brush", "Brush", Some("B"), "Window>Tools"),
 diff --git a/crates/ui-egui/src/panels/detail.rs b/crates/ui-egui/src/panels/detail.rs
-index 71197ae4f..2250d49fa 100644
+index 71197ae4f..6e8ab617c 100644
 --- a/crates/ui-egui/src/panels/detail.rs
 +++ b/crates/ui-egui/src/panels/detail.rs
 @@ -15,6 +15,7 @@ use crate::theme::Tokens;
@@ -7260,7 +9114,7 @@ index 71197ae4f..2250d49fa 100644
 +    let line = Stroke::new(0.7, Color32::from_rgba_unmultiplied(0, 229, 255, 160));
 +    let dot = Color32::from_rgb(0, 229, 255);
 +    for (i, face) in f.faces.iter().enumerate() {
-+        match f.meshes.get(i).filter(|m| m.len() == lightcraft_faces::mesh::POINTS) {
++        match f.meshes.get(i).filter(|m| lightcraft_faces::mesh::is_mesh_len(m.len())) {
 +            Some(m) => {
 +                let photo_map = map;
 +                let sp = d.beauty.aligned_mesh(m, i, |x, y| {
@@ -7320,7 +9174,7 @@ index 71197ae4f..2250d49fa 100644
      }
 diff --git a/crates/ui-egui/src/panels/detail/anchors.rs b/crates/ui-egui/src/panels/detail/anchors.rs
 new file mode 100644
-index 000000000..6ebdd9d16
+index 000000000..3960d3afb
 --- /dev/null
 +++ b/crates/ui-egui/src/panels/detail/anchors.rs
 @@ -0,0 +1,167 @@
@@ -7383,7 +9237,7 @@ index 000000000..6ebdd9d16
 +        .meshes
 +        .iter()
 +        .enumerate()
-+        .map(|(face, m)| (m.len() == lightcraft_develop::MESH_POINTS).then(|| b.aligned_mesh(m, face, project)))
++        .map(|(face, m)| lightcraft_develop::is_mesh(m).then(|| b.aligned_mesh(m, face, project)))
 +        .collect();
 +    if !dragging
 +        && resp.contains_pointer()
@@ -7529,10 +9383,10 @@ index 14356e4b4..d224d5721 100644
              control(app, ui, d, c, true);
 diff --git a/crates/ui-egui/src/panels/edit/beauty.rs b/crates/ui-egui/src/panels/edit/beauty.rs
 new file mode 100644
-index 000000000..ca6dcab0d
+index 000000000..d59c122af
 --- /dev/null
 +++ b/crates/ui-egui/src/panels/edit/beauty.rs
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,372 @@
 +//! The beauty branch: the Edit panel's Beauty section (skin, makeup, eyes, face data). Kept in
 +//! its own file so the shipped `edit.rs` merges cleanly with each LightCraft release.
 +
@@ -7541,9 +9395,23 @@ index 000000000..ca6dcab0d
 +/// The Beauty section, between Detail and Effects.
 +pub(super) fn section_ui(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
 +    section(app, ui, d, "beauty", "Beauty", |app, ui, d| {
-+        for c in ["beauty.smooth", "beauty.whiten", "beauty.slim", "beauty.eyes"] {
++        beauty_styles(app, ui, d);
++        for c in ["beauty.smooth", "beauty.whiten"] {
 +            control(app, ui, d, c, true);
 +        }
++        sub_title(ui, crate::i18n::tr("Skin details"));
++        for c in ["beauty.dark_circles", "beauty.eye_bags", "beauty.nasolabial", "beauty.shine", "beauty.pores", "beauty.redness"] {
++            control(app, ui, d, c, true);
++        }
++        sub_title(ui, crate::i18n::tr("Eyes and contour"));
++        for c in ["beauty.eye_white", "beauty.aegyo", "beauty.catchlight", "beauty.contour"] {
++            control(app, ui, d, c, true);
++        }
++        sub_title(ui, crate::i18n::tr("Face shape"));
++        for c in ["beauty.slim", "beauty.cheek", "beauty.jaw", "beauty.chin", "beauty.nose_width", "beauty.mouth_size", "beauty.eyes"] {
++            control(app, ui, d, c, true);
++        }
++        sub_title(ui, crate::i18n::tr("Makeup"));
 +        control(app, ui, d, "beauty.lipstick", true);
 +        control(app, ui, d, "beauty.lipstick_hue", true);
 +        beauty_presets(app, ui, "lipstick_hue", &[("Red", 25.0), ("Rose", 0.0), ("Coral", 45.0), ("Berry", 345.0)]);
@@ -7749,7 +9617,7 @@ index 000000000..ca6dcab0d
 +                    let frame=lightcraft_pipeline::geometry::Frame::new(photo.width.max(1) as usize,photo.height.max(1) as usize,d,false);
 +                    let (w,h)=(frame.ow as f32,frame.oh as f32);
 +                    let mut pins=new.mesh_pins.clone();
-+                    for (face,m) in f.meshes.iter().enumerate().filter(|(_,m)|m.len()==lightcraft_develop::MESH_POINTS) {
++                    for (face,m) in f.meshes.iter().enumerate().filter(|(_,m)|lightcraft_develop::is_mesh(m)) {
 +                        let mut a:Vec<[f32;2]>=m.iter().map(|q|[q[0]*w,q[1]*h]).collect(); let mut b=a.clone();
 +                        old.pose_mesh(&mut a); new.pose_mesh(&mut b);
 +                        for pin in pins.iter_mut().filter(|p|p.face==face && p.vertex<a.len()) {
@@ -7811,7 +9679,7 @@ index 000000000..ca6dcab0d
 +                if let Some(photo)=app.session.catalog.photo(id) {
 +                    let frame=lightcraft_pipeline::geometry::Frame::new(photo.width.max(1) as usize,photo.height.max(1) as usize,d,false);
 +                    let (w,h)=(frame.ow as f32,frame.oh as f32);
-+                    for (face,m) in f.meshes.iter().enumerate().filter(|(_,m)|m.len()==lightcraft_develop::MESH_POINTS) {
++                    for (face,m) in f.meshes.iter().enumerate().filter(|(_,m)|lightcraft_develop::is_mesh(m)) {
 +                        let mut pts:Vec<[f32;2]>=m.iter().map(|q|[q[0]*w,q[1]*h]).collect();
 +                        b.pose_mesh(&mut pts);
 +                        for vertex in lightcraft_develop::DEFAULT_MESH_PINS {
@@ -7845,6 +9713,52 @@ index 000000000..ca6dcab0d
 +        let _ = app.run("develop.merge", serde_json::json!({"settings": {"beauty": {key: hue}}, "label": "Beauty"}));
 +    }
 +}
++
++/// 一鍵風格 / 我的風格: the built-in looks and the user's saved ones set the skin, detail and
++/// face-shape sliders together (`beauty.styleApply`); makeup colours and face data stay.
++fn beauty_styles(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
++    const BUILTIN: [(&str, &str); 4] = [("natural", "Natural look"), ("korean", "Korean look"), ("glam", "Glam look"), ("reset", "Reset look")];
++    let names = app.session.beauty_style_names();
++    let mut run: Option<(&str, serde_json::Value)> = None;
++    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 6 }).show(ui, |ui| {
++        ui.horizontal_wrapped(|ui| {
++            for (id, label) in BUILTIN {
++                if ui.small_button(crate::i18n::tr(label)).clicked() {
++                    run = Some(("beauty.styleApply", json!({"builtin": id})));
++                }
++            }
++        });
++        ui.horizontal_wrapped(|ui| {
++            for name in &names {
++                let b = ui.small_button(name.as_str()).on_hover_text(crate::i18n::tr("Right-click to delete"));
++                if b.clicked() {
++                    run = Some(("beauty.styleApply", json!({"name": name})));
++                }
++                b.context_menu(|ui| {
++                    if ui.button(crate::i18n::tr("Delete style")).clicked() {
++                        run = Some(("beauty.styleDelete", json!({"name": name})));
++                        ui.close();
++                    }
++                });
++            }
++            if ui.small_button(crate::i18n::tr("+ Save as my style")).clicked() {
++                let mut n = names.len() + 1;
++                let base = crate::i18n::tr("My style");
++                while names.iter().any(|x| *x == format!("{base} {n}")) {
++                    n += 1;
++                }
++                run = Some(("beauty.styleSave", json!({"name": format!("{base} {n}")})));
++            }
++        });
++        let mut auto = d.beauty.auto;
++        if ui.checkbox(&mut auto, crate::i18n::tr("Auto strength by skin")).on_hover_text(crate::i18n::tr("Each photo gets as much smoothing, under-eye, smile-line and shine work as its skin needs")).changed() {
++            run = Some(("develop.merge", json!({"settings": {"beauty": {"auto": auto}}, "label": "Beauty"})));
++        }
++    });
++    if let Some((cmd, p)) = run {
++        let _ = app.run(cmd, p);
++    }
++}
 diff --git a/crates/ui-egui/src/panels/right.rs b/crates/ui-egui/src/panels/right.rs
 index 851a26d4a..e62b47ea9 100644
 --- a/crates/ui-egui/src/panels/right.rs
@@ -7873,10 +9787,10 @@ index f946dadbe..575a46d11 100644
              // None, the first item, is what shows while no brush is chosen: the photo then takes no new
 diff --git a/crates/ui-egui/src/panels/right/reflection.rs b/crates/ui-egui/src/panels/right/reflection.rs
 new file mode 100644
-index 000000000..8f0005442
+index 000000000..75dee0565
 --- /dev/null
 +++ b/crates/ui-egui/src/panels/right/reflection.rs
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,191 @@
 +use lightcraft_develop::{ReflectionRemoval, ReflectionStroke};
 +use lightcraft_catalog::{PhotoId, Source};
 +
@@ -7890,6 +9804,7 @@ index 000000000..8f0005442
 +    strength: u8,
 +    ratio: u8,
 +    fill: bool,
++    quality: u8,
 +    brush: bool,
 +    show_mask: bool,
 +    radius: f32,
@@ -7899,7 +9814,7 @@ index 000000000..8f0005442
 +
 +impl Default for Settings {
 +    fn default() -> Self {
-+        Self { enabled: false, strength: 85, ratio: 75, fill: false, brush: false, show_mask: true, radius: 3.0, strokes: Vec::new(), drawing: false }
++        Self { enabled: false, strength: 85, ratio: 75, fill: false, quality: 0, brush: false, show_mask: true, radius: 3.0, strokes: Vec::new(), drawing: false }
 +    }
 +}
 +
@@ -7966,6 +9881,7 @@ index 000000000..8f0005442
 +            strength: edit.strength,
 +            ratio: edit.ratio,
 +            fill: edit.fill,
++            quality: edit.quality.min(2),
 +            brush: edit.frame.is_some(),
 +            strokes: if valid_frame { edit.strokes.clone() } else { Vec::new() },
 +            show_mask: false,
@@ -8005,6 +9921,14 @@ index 000000000..8f0005442
 +        }
 +        ui.checkbox(&mut settings.fill, tr("Smart Fill Reflection Highlights"))
 +            .on_hover_text(tr("Fill small bright reflection spots using nearby pixels."));
++        ui.horizontal(|ui| {
++            ui.label(tr("Reflection Quality"));
++            for (q, name) in [(0u8, "Standard Quality"), (1, "High Quality"), (2, "Best Quality")] {
++                ui.selectable_value(&mut settings.quality, q, tr(name));
++            }
++        })
++        .response
++        .on_hover_text(tr("High runs the model again at a larger size for finer detail (about 3× slower); Best also averages a mirrored run (about 6× slower)."));
 +    });
 +    let restore = ui.button(tr("Restore Reflection Removal"))
 +        .on_hover_text(tr("Turn off reflection removal and reset its settings."));
@@ -8032,6 +9956,7 @@ index 000000000..8f0005442
 +                    strength: settings.strength,
 +                    ratio: settings.ratio,
 +                    fill: settings.fill,
++                    quality: settings.quality,
 +                    strokes: if settings.brush { settings.strokes.clone() } else { Vec::new() },
 +                    frame: settings.brush.then_some(frame),
 +                };
